@@ -369,6 +369,8 @@ def scan():
 def use(ident):
     result,status=deduct("id",ident,"manual")
     flash(result["message"],"ok" if status==200 else "error")
+    if request.form.get("return_to") == "overview":
+        return redirect(url_for("home",tab="overview",_anchor="stocked-containers"))
     return redirect(url_for("home",tab="inventory"))
 
 @app.post("/correct/<int:ident>")

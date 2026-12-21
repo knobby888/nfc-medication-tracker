@@ -210,4 +210,20 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn('data-stock-id="1"',html)
         self.assertIn("1 container with stock",html)
 
+
+    def test_overview_manual_deduction(self):
+        self.assertEqual(self.post("/correct/1",grams="0.5").status_code,302)
+        html=self.client.get("/?tab=overview",headers=self.headers).text
+        self.assertIn('name="return_to" value="overview"',html)
+        self.assertIn('Record 0.5g deduction from Legacy flower',html)
+        r=self.post("/use/1",return_to="overview")
+        self.assertEqual(r.status_code,302)
+        self.assertEqual(r.location,"/?tab=overview#stocked-containers")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
+        self.assertEqual(self.read("SELECT kind FROM events WHERE delta=-1 ORDER BY id DESC LIMIT 1")[0]["kind"],"manual")
+        self.assertNotIn('data-stock-id="1"',self.client.get(r.location,headers=self.headers).text)
+        self.assertEqual(self.post("/use/1",return_to="overview").location,"/?tab=overview#stocked-containers")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
+        self.assertEqual(self.post("/use/1",return_to="https://example.com").location,"/?tab=inventory")
+
 if __name__=="__main__": unittest.main()

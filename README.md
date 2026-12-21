@@ -27,7 +27,7 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 ## Pages and functionality
 
-- Overview: current stock, values, a card for every non-archived container with more than 0g remaining (including unassigned NFC tags), usage trend, delivery countdown, historical daily average and stock projections.
+- Overview: current stock, values, a card for every non-archived container with more than 0g remaining (including unassigned NFC tags) and a direct −0.5g manual deduction button on each stocked card, usage trend, delivery countdown, historical daily average and stock projections.
 - Containers: 10g registration, half-gram scans, measured corrections, product metadata, archived containers and reusable tags.
 - Prescription cycles: non-overlapping user-entered dates (defaults 28 days), optional prescribed allowance, attached purchases, expenditure and recorded usage.
 - Finances: purchase costs separate from usage value, device/consultation expenses, monthly and annual totals, known historical balances, reconciliation.
