@@ -243,9 +243,8 @@ def correct(ident):
     with db(True) as c:
         p=get_product(c,ident)
         n=units("grams",Decimal(p["start_units"])/2)
-        if n!=p["remaining"]:
-            c.execute("UPDATE products SET remaining=? WHERE id=?",(n,ident))
-            record(c,p,"correction",n-p["remaining"],p["remaining"],n,detail=clean("reason",250))
+        c.execute("UPDATE products SET remaining=? WHERE id=?",(n,ident))
+        record(c,p,"correction",n-p["remaining"],p["remaining"],n,detail=clean("reason",250))
     flash("Measured balance recorded.")
     return redirect(url_for("home",tab="inventory"))
 
@@ -321,6 +320,12 @@ def dataset(c):
         e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)/p.get("start_units",20))) if e["is_usage"] else 0
         e["estimated_cost"]=e["is_usage"] and e["cost"] is None
         e["archived"]=p.get("archived",0)
+    for p in products:
+        measured=next((e for e in events if e["product"]==p["id"] and e["kind"]=="correction" and e["after_units"] is not None),None)
+        last=next((e for e in events if e["product"]==p["id"] and e["kind"] in ("scan","manual","correction","undo","legacy") and (e["delta"]!=0 or e["kind"]=="correction")),None)
+        p["measured_units"]=measured["after_units"] if measured else None
+        p["measured_time"]=measured["time"] if measured else None
+        p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else "Estimated"
     return products,events,cycles,expenses
 
 def summarize(data):
@@ -381,6 +386,7 @@ def summarize(data):
         if e["after_units"] is not None and e["price_snapshot"] is not None and e["start_snapshot"]:
             by_product[e["product"]].append(e)
     # Fill calendar gaps since the first recorded month for continuous reporting.
+    if products or events: monthly[iso[:7]]
     if monthly:
         start_month=date.fromisoformat(min(monthly.keys())+"-01")
         stop_month=today.replace(day=1)
@@ -400,7 +406,8 @@ def summarize(data):
         m.update(balance=balance if known else None,balance_value=balance_value if known else None,known=known,unknown=unknown)
         a=annual[k[:4]]
         for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]+=m[field]
-    return dict(today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
+    finance_bars=[dict(label=k,amount=m["purchase"]+m["expenses"]) for k,m in sorted(monthly.items())[-12:]]
+    return dict(finance_bars=finance_bars,finance_peak=max([1]+[b["amount"] for b in finance_bars]),today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
         catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in products),
         average=average,avg_days=avg_days,daily_cost=week_cost/avg_days,stock_days=remaining/average if average else None,
         today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
@@ -446,9 +453,9 @@ def exports(data):
     products,events,cycles,expenses=data
     s=summarize(data)
     result={"transactions.csv":transaction_csv(events)}
-    result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Estimated remaining grams","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
+    result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Remaining grams","Balance basis","Last measured grams","Last measurement UTC","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
-          grams(p["start_units"]),grams(p["remaining"]),grams(p["start_units"]-p["remaining"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),
+          grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),
           cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]),cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"]) for p in products))
     result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes"],
         ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"]) for p in products))
