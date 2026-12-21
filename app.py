@@ -1,121 +1,575 @@
-import os, sqlite3, hmac, csv, io, math, datetime, tempfile
-from flask import Flask, request, redirect, render_template_string, jsonify, Response, abort
-app=Flask(__name__)
-DB='/data/tracker.db'; KEY=os.environ['SCAN_KEY']; PASSWORD=os.environ['ADMIN_PASSWORD']
-def db():
- c=sqlite3.connect(DB,timeout=15); c.row_factory=sqlite3.Row; return c
-with db() as c:
- c.executescript('CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,tag TEXT UNIQUE,name TEXT,remaining INTEGER,price REAL); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,product INTEGER,delta INTEGER,time TEXT DEFAULT CURRENT_TIMESTAMP,undone INTEGER DEFAULT 0); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);')
- c.execute('BEGIN IMMEDIATE')
- for table,col,definition in [('products','archived','INTEGER DEFAULT 0'),('events','kind',"TEXT DEFAULT 'legacy'"),('events','cost','REAL')]:
-  if col not in [r['name'] for r in c.execute('PRAGMA table_info('+table+')')]: c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {definition}')
-def snapshot(path):
- with db() as src, sqlite3.connect(path) as dest: src.backup(dest)
-def daily_backup():
- folder='/data/backups'; os.makedirs(folder,exist_ok=True); day=datetime.date.today().isoformat(); path=f'{folder}/{day}.db'
- if not os.path.exists(path):
-  fd,tmp=tempfile.mkstemp(dir=folder); os.close(fd)
-  try: snapshot(tmp); os.replace(tmp,path)
-  finally:
-   if os.path.exists(tmp): os.unlink(tmp)
-  for old in sorted(x for x in os.listdir(folder) if x.endswith('.db'))[:-30]: os.unlink(os.path.join(folder,old))
+"""Local flower inventory. Weights are integer half-gram units; timestamps are UTC."""
+import csv, io, os, sqlite3, hmac, hashlib, math, tempfile, time, fcntl, logging
+from collections import defaultdict
+from contextlib import contextmanager, closing
+from datetime import date, datetime, timedelta, timezone
+from calendar import monthrange
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from flask import Flask, request, redirect, render_template, jsonify, Response, abort, url_for, flash
+
+app = Flask(__name__)
+ROOT = Path(os.environ.get("TRACKER_DATA", "/data"))
+ROOT.mkdir(parents=True, exist_ok=True)
+DB = ROOT / "tracker.db"
+KEY = os.environ["SCAN_KEY"]
+PASSWORD = os.environ["ADMIN_PASSWORD"]
+CSRF = hmac.new(PASSWORD.encode(), b"tracker-v2-form:" + KEY.encode(), hashlib.sha256).hexdigest()
+app.secret_key = hmac.new(PASSWORD.encode(), b"tracker-session:" + KEY.encode(), hashlib.sha256).digest()
+app.config.update(MAX_CONTENT_LENGTH=128*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
+TZ = ZoneInfo("Europe/London")
+log = logging.getLogger(__name__)
+
+def now():
+    return datetime.now(timezone.utc)
+
+def local_today():
+    return now().astimezone(TZ).date()
+
+def event_day(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).replace(tzinfo=timezone.utc).astimezone(TZ).date()
+
+@contextmanager
+def db(write=False):
+    with closing(sqlite3.connect(DB, timeout=30)) as c:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        with c:
+            c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield c
+
+@contextmanager
+def maintenance_lock():
+    with open(ROOT / ".maintenance.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+def atomic_backup(path):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".backup-")
+    os.close(fd)
+    try:
+        with closing(sqlite3.connect(DB, timeout=30)) as source, closing(sqlite3.connect(tmp)) as dest:
+            source.backup(dest)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def migrate():
+    # Lock against other Gunicorn workers and the maintenance process.
+    with maintenance_lock():
+        if DB.exists() and not (ROOT / "pre-analytics.db").exists():
+            with closing(sqlite3.connect(DB)) as check:
+                existing = {r[1] for r in check.execute("PRAGMA table_info(products)")}
+            if existing and "original_tag" not in existing:
+                atomic_backup(ROOT / "pre-analytics.db")
+        with db(True) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,tag TEXT UNIQUE,name TEXT,remaining INTEGER,price REAL)")
+            c.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,product INTEGER,delta INTEGER,time TEXT DEFAULT CURRENT_TIMESTAMP,undone INTEGER DEFAULT 0)")
+            c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)")
+            additions = {
+                "products": {"archived":"INTEGER DEFAULT 0", "original_tag":"TEXT", "manufacturer":"TEXT DEFAULT ''",
+                             "thc":"TEXT DEFAULT ''", "cbd":"TEXT DEFAULT ''", "batch":"TEXT DEFAULT ''",
+                             "rating":"INTEGER DEFAULT 0", "notes":"TEXT DEFAULT ''", "purchased":"TEXT", "cycle_id":"INTEGER",
+                             "start_units":"INTEGER DEFAULT 20"},
+                "events": {"kind":"TEXT DEFAULT 'legacy'", "cost":"REAL", "before_units":"INTEGER", "after_units":"INTEGER",
+                           "product_name":"TEXT", "tag_snapshot":"TEXT", "price_snapshot":"REAL", "manufacturer_snapshot":"TEXT",
+                           "thc_snapshot":"TEXT", "cbd_snapshot":"TEXT", "batch_snapshot":"TEXT", "reverses":"INTEGER",
+                           "start_snapshot":"INTEGER", "cycle_snapshot":"INTEGER", "detail":"TEXT DEFAULT ''"},
+            }
+            for table, columns in additions.items():
+                existing = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+                for column, definition in columns.items():
+                    if column not in existing:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            c.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY,start TEXT NOT NULL,end TEXT NOT NULL,delivery TEXT NOT NULL,allowance_units INTEGER,notes TEXT DEFAULT '')")
+            c.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,date TEXT NOT NULL,category TEXT NOT NULL,description TEXT NOT NULL,pence INTEGER NOT NULL)")
+            c.execute("CREATE INDEX IF NOT EXISTS events_product_time ON events(product,time)")
+            for p in c.execute("SELECT id,tag,archived FROM products WHERE original_tag IS NULL").fetchall():
+                tag = p["tag"]
+                if p["archived"] and tag and tag.startswith(f"archived:{p['id']}:"):
+                    tag = tag.split(":",2)[2]
+                c.execute("UPDATE products SET original_tag=? WHERE id=?", (tag,p["id"]))
+                c.execute("""INSERT INTO events(product,delta,kind,after_units,product_name,tag_snapshot,price_snapshot,
+                    manufacturer_snapshot,thc_snapshot,cbd_snapshot,batch_snapshot,start_snapshot,cycle_snapshot,detail)
+                    SELECT id,0,'opening',remaining,name,original_tag,price,manufacturer,thc,cbd,batch,start_units,cycle_id,
+                    'Balance at upgrade; prior balance not reconstructed' FROM products WHERE id=?""",(p["id"],))
+migrate()
+
+def same(a,b):
+    return hmac.compare_digest((a or "").encode(), b.encode())
+
 @app.before_request
-def auth():
- if request.endpoint=='scan':
-  if not hmac.compare_digest(request.headers.get('X-Scan-Key',''),KEY): abort(403)
- else:
-  a=request.authorization
-  if not a or a.username!='admin' or not hmac.compare_digest(a.password or '',PASSWORD): return Response('Login required',401,{'WWW-Authenticate':'Basic realm="Tracker"'})
-  if request.method=='POST' and not hmac.compare_digest(request.form.get('csrf',''),KEY): abort(403)
- try: daily_backup()
- except Exception: app.logger.exception('Backup failed')
-PAGE='''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>NFC Inventory</title><style>
-:root{color-scheme:dark;--bg:#10141c;--panel:#1b2330;--ink:#e8eef7;--muted:#a7b4c8;--accent:#79e0b5}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui}main{max-width:1100px;margin:auto;padding:24px}header,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}h1{font-size:30px;margin:0}h2{font-size:19px}small,p{color:var(--muted)}a{color:var(--accent)}nav{justify-content:flex-start;margin:24px 0}section,.tile{background:var(--panel);border:1px solid #344052;border-radius:16px;padding:18px;margin-bottom:14px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}.metric{font-size:30px;font-weight:700;margin-top:8px}button,input{font:inherit;padding:10px;border-radius:8px;border:1px solid #46556b;margin:3px;max-width:100%}button{background:var(--accent);color:#10251d;font-weight:650;cursor:pointer}input{background:var(--bg);color:var(--ink)}progress{width:100%;accent-color:var(--accent)}form{margin:6px 0}details{margin-top:12px}summary{cursor:pointer;color:var(--accent)}.bar{height:12px;background:var(--accent);border-radius:5px;min-width:0}.chartrow{display:grid;grid-template-columns:95px 1fr 55px;gap:10px;align-items:center;margin:9px 0}.history{border-bottom:1px solid #344052;padding:8px 0}.light{--bg:#edf2f6;--panel:#fff;--ink:#172331;--muted:#4b5c70;--accent:#16835c;color-scheme:light}.light button{color:white} @media(max-width:550px){main{padding:12px}.grid{grid-template-columns:1fr 1fr}.metric{font-size:24px}}
-</style></head><body><main><header><div><small>LOCAL INVENTORY / V2</small><h1>NFC Tracker</h1></div><button onclick="document.body.classList.toggle('light');localStorage.setItem('theme',document.body.classList.contains('light')?'light':'dark')">Theme</button></header><script>if(localStorage.getItem('theme')==='light')document.body.classList.add('light')</script><nav><a href="#inventory">Inventory</a><a href="#analytics">Analytics</a><a href="#nfc">NFC setup</a><a href="#history">History</a><a href="/export">CSV</a><a href="/backup">Backup</a></nav><div class="grid"><div class="tile"><small>Stock remaining</small><div class="metric">{{total}} g</div></div><div class="tile"><small>Remaining value</small><div class="metric">£{{'%.2f'|format(value)}}</div></div><div class="tile"><small>Recorded this month</small><div class="metric">{{month}} g</div></div><div class="tile"><small>Estimated stock duration</small><div class="metric">{{days}} </div></div></div><h2 id="inventory">Active containers</h2><div class="grid">{% for p in products if not p.archived %}<section><div class="line"><strong>{{p.name}}</strong><small>{{p.tag}}</small></div><div class="metric">{{p.remaining/2}} g</div><progress value="{{p.remaining}}" max="20"></progress><p>£{{'%.2f'|format(p.price/10)}}/g · £{{'%.2f'|format(p.price*p.remaining/20)}} remaining</p><form method="post" action="/use/{{p.id}}"><input type="hidden" name="csrf" value="{{key}}"><button {% if not p.remaining %}disabled{% endif %}>Record −0.5g</button></form><details><summary>Manage container</summary><form method="post" action="/correct/{{p.id}}"><input type="hidden" name="csrf" value="{{key}}"><input name="grams" type="number" min="0" max="10" step="0.5" required placeholder="Actual grams"><button>Correct stock</button></form><form method="post" action="/edit/{{p.id}}"><input type="hidden" name="csrf" value="{{key}}"><input name="name" value="{{p.name}}" required><input name="price" type="number" min="0" step="0.01" value="{{p.price}}" required><button>Save</button></form><form method="post" action="/archive/{{p.id}}"><input type="hidden" name="csrf" value="{{key}}"><button>Archive & release tag</button></form></details></section>{% endfor %}</div><section><h2>Register container</h2><form method="post" action="/add"><input type="hidden" name="csrf" value="{{key}}"><input name="name" required placeholder="Product"><input name="tag" required placeholder="Tag e.g. jar01"><input name="price" type="number" min="0" step="0.01" placeholder="10g price (£)"><button>Add 10g container</button></form><details><summary>Archived containers</summary>{% for p in products if p.archived %}<p>{{p.name}} · {{p.remaining/2}}g · £{{p.price}}</p>{% endfor %}</details></section><section id="analytics"><h2>Usage analytics</h2><p>Estimated usage from recorded deductions. Historical corrections of −0.5g may be included.</p><nav>{% for n in [7,30,90] %}<a href="/?period={{n}}#analytics">{{n}} days</a>{% endfor %}</nav>{% for label,amount in bars %}<div class="chartrow"><small>{{label}}</small><div class="bar" style="width:{{100*amount/peak}}%"></div><small>{{amount}}g</small></div>{% endfor %}<p>Today: {{today}}g · Last 7 days: {{week}}g · Recorded cost this month: £{{'%.2f'|format(cost)}}</p><form method="post" action="/allowance"><input type="hidden" name="csrf" value="{{key}}"><label>Monthly inventory allowance (g) <input name="allowance" type="number" min="0" step="0.5" value="{{allowance}}"></label><button>Save</button></form>{% if allowance %}<progress value="{{month}}" max="{{allowance}}"></progress><p>{{month}}g recorded against {{allowance}}g allowance. Not a dosing recommendation.</p>{% endif %}</section><section id="nfc"><h2>NFC configuration</h2><p>POST {{url}}scan · JSON body: tag = your container tag (case sensitive). Header: X-Scan-Key, using your existing secret. Speak the message field of the response.</p><p>Archive an old container and register a new one with the same tag to reuse its iPhone automation.</p><p>Local HTTP only. Do not expose this service to the internet. Backups are made on the first authenticated request each day, retaining up to 30 daily copies.</p></section><section id="history"><h2>Recent activity (UTC)</h2>{% for e in events %}<div class="history"><div class="line"><strong>{{e.name}}</strong><span>{{e.delta/2}}g · {{e.kind}}</span></div><small>{{e.time}} {% if e.undone %}· reversed{% endif %}</small>{% if not e.undone and e.delta==-1 and e.kind in ['scan','manual','legacy'] and not e.archived %}<form method="post" action="/undo/{{e.id}}"><input type="hidden" name="csrf" value="{{key}}"><button>Undo</button></form>{% endif %}</div>{% endfor %}</section></main></body></html>'''
-@app.get('/')
-def home():
- period=request.args.get('period',7,type=int); period=period if period in (7,30,90) else 7
- with db() as c:
-  p=c.execute('SELECT * FROM products ORDER BY id DESC').fetchall(); e=c.execute('SELECT events.*,products.name,products.archived FROM events JOIN products ON products.id=events.product ORDER BY events.id DESC LIMIT 50').fetchall()
-  rows=c.execute("SELECT date(time) day,COUNT(*)/2.0 grams,SUM(COALESCE(cost,products.price/20)) cost FROM events JOIN products ON products.id=events.product WHERE delta=-1 AND undone=0 AND kind IN ('scan','manual','legacy') GROUP BY date(time)").fetchall(); setting=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
- now=datetime.datetime.now(datetime.timezone.utc).date(); daily={r['day']:r['grams'] for r in rows}; today=daily.get(now.isoformat(),0); week=sum(daily.get((now-datetime.timedelta(days=i)).isoformat(),0) for i in range(7)); month=sum(r['grams'] for r in rows if r['day'].startswith(now.strftime('%Y-%m'))); cost=sum(r['cost'] for r in rows if r['day'].startswith(now.strftime('%Y-%m'))); bars=[((now-datetime.timedelta(days=i)).strftime('%d %b'),daily.get((now-datetime.timedelta(days=i)).isoformat(),0)) for i in reversed(range(period))]; total=sum(x['remaining']/2 for x in p if not x['archived']); value=sum(x['price']*x['remaining']/20 for x in p if not x['archived'])
- return render_template_string(PAGE,products=p,events=e,total=total,value=value,key=KEY,month=month,cost=cost,today=today,week=week,days=f'{total*7/week:.1f} days' if week else '—',bars=bars,peak=max([1]+[x[1] for x in bars]),allowance=float(setting['value']) if setting else 0,url=request.host_url)
-def number(name,maximum):
- try: n=float(request.form.get(name) or 0)
- except ValueError: abort(400)
- if not math.isfinite(n) or not 0<=n<=maximum: abort(400)
- return n
-@app.post('/add')
+def authenticate():
+    if request.endpoint == "scan":
+        if not same(request.headers.get("X-Scan-Key"), KEY): abort(403)
+    else:
+        a = request.authorization
+        if not a or a.username != "admin" or not same(a.password, PASSWORD):
+            return Response("Login required", 401, {"WWW-Authenticate": 'Basic realm="Tracker"'})
+        if request.method == "POST" and not same(request.form.get("csrf"), CSRF): abort(403)
+
+@app.after_request
+def finish(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    if request.method == "POST" and 200 <= response.status_code < 400:
+        try: maintain()
+        except Exception: app.logger.exception("CSV refresh failed; maintenance will retry")
+    return response
+
+def clean(name, limit=200, required=False):
+    value = request.form.get(name, "").strip()
+    if len(value)>limit or (required and not value): abort(400, f"Invalid {name}")
+    return value
+
+def number(name, maximum, default=None):
+    value = request.form.get(name, "")
+    if value == "" and default is not None: return default
+    try: n = Decimal(value)
+    except InvalidOperation: abort(400, f"Invalid {name}")
+    if not n.is_finite() or not 0 <= n <= maximum: abort(400, f"Invalid {name}")
+    return n
+
+def units(name, maximum=100, default=None):
+    n = number(name, maximum, default)
+    if n is None or n*2 != int(n*2): abort(400, "Use 0.5g increments")
+    return int(n*2)
+
+def money(name):
+    n = number(name, 100000, Decimal("0"))
+    if n*100 != int(n*100): abort(400, "Use pounds and pence")
+    return int(n*100)
+
+def form_date(name, optional=False):
+    value = clean(name, 10)
+    if optional and not value: return None
+    try:
+        parsed=date.fromisoformat(value)
+        if not 1900<=parsed.year<=2100: raise ValueError
+        return parsed.isoformat()
+    except ValueError: abort(400, f"Invalid {name}")
+
+def optional_pct(name):
+    if not request.form.get(name, "").strip(): return ""
+    return str(number(name, 100))
+
+def get_product(c, ident, active=True):
+    p = c.execute("SELECT * FROM products WHERE id=?" + (" AND archived=0" if active else ""), (ident,)).fetchone()
+    if not p: abort(404, "Container not found")
+    return dict(p)
+
+def record(c, p, kind, delta, before, after, cost=None, reverses=None, detail=""):
+    return c.execute("""INSERT INTO events(product,delta,kind,cost,before_units,after_units,product_name,
+        tag_snapshot,price_snapshot,manufacturer_snapshot,thc_snapshot,cbd_snapshot,batch_snapshot,
+        reverses,start_snapshot,cycle_snapshot,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (p["id"],delta,kind,cost,before,after,p["name"],p["original_tag"] or p["tag"],p["price"],
+         p["manufacturer"],p["thc"],p["cbd"],p["batch"],reverses,p["start_units"],p["cycle_id"],detail)).lastrowid
+
+def product_fields(c):
+    cycle = clean("cycle_id", 20)
+    if cycle:
+        try: cycle = int(cycle)
+        except ValueError: abort(400)
+        if not c.execute("SELECT 1 FROM cycles WHERE id=?", (cycle,)).fetchone(): abort(400)
+    else: cycle = None
+    rating = int(number("rating",5,Decimal(0)))
+    if request.form.get("rating") and Decimal(request.form["rating"]) != rating: abort(400)
+    return dict(name=clean("name",120,True),manufacturer=clean("manufacturer"),thc=optional_pct("thc"),cbd=optional_pct("cbd"),
+                batch=clean("batch"),rating=rating,notes=clean("notes",2000),price=money("price")/100,
+                purchased=form_date("purchased",True),cycle_id=cycle)
+
+@app.post("/add")
 def add():
- name=request.form['name'].strip(); tag=request.form['tag'].strip(); price=number('price',100000)
- if not name or not tag or tag.startswith('archived:'): abort(400)
- try:
-  with db() as c: c.execute('INSERT INTO products(tag,name,remaining,price) VALUES(?,?,20,?)',(tag,name,price))
- except sqlite3.IntegrityError: abort(400,'Duplicate tag')
- return redirect('/')
-@app.post('/edit/<int:id>')
-def edit(id):
- name=request.form['name'].strip(); price=number('price',100000)
- if not name: abort(400)
- with db() as c: c.execute('UPDATE products SET name=?,price=? WHERE id=? AND archived=0',(name,price,id))
- return redirect('/')
-@app.post('/archive/<int:id>')
-def archive(id):
- with db() as c:
-  c.execute('BEGIN IMMEDIATE'); p=c.execute('SELECT * FROM products WHERE id=? AND archived=0',(id,)).fetchone()
-  if not p or p['remaining']!=0: abort(409,'Correct stock to zero before archiving an empty container')
-  c.execute('UPDATE products SET archived=1,tag=? WHERE id=?',(f"archived:{id}:{p['tag']}",id))
- return redirect('/')
-@app.post('/allowance')
-def allowance():
- n=number('allowance',100000)
- with db() as c: c.execute("INSERT OR REPLACE INTO settings VALUES('allowance',?)",(str(n),))
- return redirect('/#analytics')
-def deduct(field,value,kind):
- with db() as c:
-  c.execute('BEGIN IMMEDIATE'); p=c.execute('SELECT * FROM products WHERE archived=0 AND '+field+'=?',(value,)).fetchone()
-  if not p: return {'message':'Unknown tag'},404
-  if p['remaining']<1: return {'message':'Container empty'},409
-  if c.execute("SELECT 1 FROM events WHERE product=? AND delta=-1 AND undone=0 AND kind IN ('scan','manual','legacy') AND time>=datetime('now','-5 seconds')",(p['id'],)).fetchone(): return {'message':'Duplicate ignored'},409
-  c.execute('UPDATE products SET remaining=remaining-1 WHERE id=?',(p['id'],)); c.execute('INSERT INTO events(product,delta,kind,cost) VALUES(?,-1,?,?)',(p['id'],kind,p['price']/20))
-  return {'message':f"{p['name']}: 0.5g recorded. {(p['remaining']-1)/2:g}g remaining",'remaining':(p['remaining']-1)/2},200
-@app.post('/scan')
+    tag=clean("tag",120,True)
+    if tag.startswith("archived:"): abort(400, "Reserved tag prefix")
+    starting=20 # All new containers are 10g, in half-gram units.
+    try:
+        with db(True) as c:
+            fields=product_fields(c)
+            fields.update(tag=tag,original_tag=tag,remaining=starting,start_units=starting)
+            if not fields["purchased"]: fields["purchased"]=local_today().isoformat()
+            ident=c.execute("INSERT INTO products("+",".join(fields)+") VALUES("+",".join("?" for _ in fields)+")",tuple(fields.values())).lastrowid
+            p=get_product(c,ident)
+            record(c,p,"registered",starting,0,starting,detail="New container")
+    except sqlite3.IntegrityError: abort(409,"Tag already assigned. Archive the empty container first.")
+    flash("10g container registered.")
+    return redirect(url_for("home",tab="inventory"))
+
+@app.post("/edit/<int:ident>")
+def edit(ident):
+    with db(True) as c:
+        old=get_product(c,ident,False)
+        fields=product_fields(c)
+        c.execute("UPDATE products SET "+",".join(k+"=?" for k in fields)+" WHERE id=?",(*fields.values(),ident))
+        p=get_product(c,ident,False)
+        changed=", ".join(k for k in fields if old[k]!=p[k])
+        if changed: record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Edited: "+changed)
+    flash("Container details saved.")
+    return redirect(url_for("home",tab="inventory"))
+
+def deduct(field, value, kind):
+    assert field in ("id","tag")
+    with db(True) as c:
+        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND {field}=?", (value,)).fetchone()
+        if row is None: return {"message":"Unknown tag"},404
+        p=dict(row)
+        if p["remaining"]<=0: return {"message":"Container empty"},409
+        if c.execute("""SELECT 1 FROM events WHERE product=? AND delta=-1 AND undone=0
+                        AND kind IN ('scan','manual','legacy') AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone():
+            return {"message":"Duplicate ignored"},409
+        remaining=p["remaining"]-1
+        c.execute("UPDATE products SET remaining=? WHERE id=?", (remaining,p["id"]))
+        record(c,p,kind,-1,p["remaining"],remaining,p["price"]/p["start_units"])
+        return {"message":f"{p['name']}: 0.5g recorded. {remaining/2:g}g remaining","remaining":remaining/2},200
+
+@app.post("/scan")
 def scan():
- data=request.get_json()
- if not isinstance(data,dict): abort(400)
- result,status=deduct('tag',str(data.get('tag','')),'scan'); return jsonify(result),status
-@app.post('/use/<int:id>')
-def use(id):
- result,status=deduct('id',id,'manual'); return redirect('/') if status==200 else (result['message'],status)
-@app.post('/correct/<int:id>')
-def correct(id):
- n=number('grams',10)*2
- if n!=int(n): abort(400)
- with db() as c:
-  c.execute('BEGIN IMMEDIATE'); p=c.execute('SELECT * FROM products WHERE id=? AND archived=0',(id,)).fetchone()
-  if not p: abort(400)
-  c.execute('UPDATE products SET remaining=? WHERE id=?',(int(n),id)); c.execute("INSERT INTO events(product,delta,kind) VALUES(?,?,'correction')",(id,int(n)-p['remaining']))
- return redirect('/')
-@app.post('/undo/<int:id>')
-def undo(id):
- with db() as c:
-  c.execute('BEGIN IMMEDIATE'); e=c.execute("SELECT * FROM events WHERE id=? AND delta=-1 AND undone=0 AND kind IN ('scan','manual','legacy')",(id,)).fetchone()
-  if not e: abort(409)
-  p=c.execute('SELECT * FROM products WHERE id=? AND archived=0',(e['product'],)).fetchone()
-  if not p or p['remaining']>=20: abort(409)
-  c.execute('UPDATE products SET remaining=remaining+1 WHERE id=?',(p['id'],)); c.execute('UPDATE events SET undone=1 WHERE id=?',(id,)); c.execute("INSERT INTO events(product,delta,kind) VALUES(?,1,'undo')",(p['id'],))
- return redirect('/')
-@app.get('/export')
-def export():
- out=io.StringIO(); w=csv.writer(out); w.writerow(['Product','Tag','Remaining grams','Price GBP','Archived'])
- with db() as c:
-  for p in c.execute('SELECT * FROM products'):
-   safe=lambda s: "'"+s if s.startswith(('=','+','-','@','\t','\r')) else s
-   w.writerow([safe(p['name']),safe(p['tag']),p['remaining']/2,p['price'],p['archived']])
- return Response(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename=inventory.csv'})
-@app.get('/backup')
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or not isinstance(data.get("tag"),str): return jsonify(message="Invalid tag"),400
+    result,status=deduct("tag",data["tag"],"scan")
+    return jsonify(result),status
+
+@app.post("/use/<int:ident>")
+def use(ident):
+    result,status=deduct("id",ident,"manual")
+    flash(result["message"],"ok" if status==200 else "error")
+    return redirect(url_for("home",tab="inventory"))
+
+@app.post("/correct/<int:ident>")
+def correct(ident):
+    with db(True) as c:
+        p=get_product(c,ident)
+        n=units("grams",Decimal(p["start_units"])/2)
+        if n!=p["remaining"]:
+            c.execute("UPDATE products SET remaining=? WHERE id=?",(n,ident))
+            record(c,p,"correction",n-p["remaining"],p["remaining"],n,detail=clean("reason",250))
+    flash("Measured balance recorded.")
+    return redirect(url_for("home",tab="inventory"))
+
+@app.post("/undo/<int:ident>")
+def undo(ident):
+    with db(True) as c:
+        e=c.execute("SELECT * FROM events WHERE id=? AND delta=-1 AND undone=0 AND kind IN ('scan','manual','legacy')",(ident,)).fetchone()
+        if not e: abort(409,"Already reversed or not a deduction")
+        p=get_product(c,e["product"])
+        # An absolute measurement supersedes earlier estimated deductions.
+        if c.execute("SELECT 1 FROM events WHERE product=? AND id>? AND kind='correction'",(p["id"],ident)).fetchone():
+            abort(409,"A later measurement superseded this deduction. Use a stock correction instead.")
+        if p["remaining"]>=p["start_units"]: abort(409,"Container is full")
+        c.execute("UPDATE products SET remaining=remaining+1 WHERE id=?",(p["id"],))
+        c.execute("UPDATE events SET undone=1 WHERE id=?",(ident,))
+        record(c,p,"undo",1,p["remaining"],p["remaining"]+1,-e["cost"] if e["cost"] is not None else None,reverses=ident)
+    flash("Deduction reversed; both records retained.")
+    return redirect(url_for("home",tab="history"))
+
+@app.post("/archive/<int:ident>")
+def archive(ident):
+    with db(True) as c:
+        p=get_product(c,ident)
+        if p["remaining"]!=0: abort(409,"Only empty containers can be archived")
+        record(c,p,"archive",0,0,0,detail="NFC tag released")
+        c.execute("UPDATE products SET archived=1,tag=? WHERE id=?",(f"archived:{ident}:{p['tag']}",ident))
+    flash("Archived. Register a new container using the same tag to reuse your iPhone automation.")
+    return redirect(url_for("home",tab="inventory"))
+
+@app.post("/cycle")
+def add_cycle():
+    start=form_date("start"); end=form_date("end"); delivery=form_date("delivery")
+    if end<start or delivery<start: abort(400,"Dates must be in order")
+    allowance=units("allowance",10000) if clean("allowance") else None
+    with db(True) as c:
+        if c.execute("SELECT 1 FROM cycles WHERE start<=? AND end>=?",(end,start)).fetchone(): abort(409,"Cycle dates overlap an existing cycle")
+        c.execute("INSERT INTO cycles(start,end,delivery,allowance_units,notes) VALUES(?,?,?,?,?)",(start,end,delivery,allowance,clean("notes",500)))
+    flash("Prescription cycle saved.")
+    return redirect(url_for("home",tab="cycles"))
+
+@app.post("/cycle/<int:ident>")
+def edit_cycle(ident):
+    start=form_date("start"); end=form_date("end"); delivery=form_date("delivery")
+    if end<start or delivery<start: abort(400,"Dates must be in order")
+    allowance=units("allowance",10000) if clean("allowance") else None
+    with db(True) as c:
+        if c.execute("SELECT 1 FROM cycles WHERE id<>? AND start<=? AND end>=?",(ident,end,start)).fetchone(): abort(409,"Cycle dates overlap")
+        c.execute("UPDATE cycles SET start=?,end=?,delivery=?,allowance_units=?,notes=? WHERE id=?",(start,end,delivery,allowance,clean("notes",500),ident))
+    flash("Cycle updated.")
+    return redirect(url_for("home",tab="cycles"))
+
+@app.post("/expense")
+def add_expense():
+    category=clean("category",30,True)
+    if category not in ("Vaporizer","Consultation","Other"): abort(400)
+    with db(True) as c:
+        c.execute("INSERT INTO expenses(date,category,description,pence) VALUES(?,?,?,?)",
+                  (form_date("date"),category,clean("description",200,True),money("amount")))
+    flash("Expense recorded.")
+    return redirect(url_for("home",tab="finance"))
+
+def dataset(c):
+    products=[dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]
+    events=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC")]
+    cycles=[dict(r) for r in c.execute("SELECT * FROM cycles ORDER BY start DESC")]
+    expenses=[dict(r) for r in c.execute("SELECT * FROM expenses ORDER BY date DESC,id DESC")]
+    by_id={p["id"]:p for p in products}
+    for e in events:
+        p=by_id.get(e["product"],{})
+        e["display_name"]=e["product_name"] or p.get("name","Unknown")
+        e["day"]=event_day(e["time"]).isoformat()
+        e["is_usage"]=e["delta"]==-1 and not e["undone"] and e["kind"] in ("scan","manual","legacy")
+        e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)/p.get("start_units",20))) if e["is_usage"] else 0
+        e["estimated_cost"]=e["is_usage"] and e["cost"] is None
+        e["archived"]=p.get("archived",0)
+    return products,events,cycles,expenses
+
+def summarize(data):
+    products,events,cycles,expenses=data
+    today=local_today(); iso=today.isoformat()
+    active=[p for p in products if not p["archived"]]
+    remaining=sum(p["remaining"]/2 for p in active)
+    value=sum(p["price"]*p["remaining"]/p["start_units"] for p in active)
+    daily=defaultdict(lambda:[0,0.0])
+    monthly=defaultdict(lambda:dict(purchase=0.0,purchased_g=0,usage=0.0,cost=0.0,expenses=0.0))
+    catalog={}
+    unknown_purchases=0
+    for p in products:
+        k=p["name"].casefold()
+        item=catalog.setdefault(k,dict(name=p["name"],count=0,grams=0,cost=0,remaining=0,rating=0,manufacturer=p["manufacturer"],price_min=None,price_max=None))
+        item["count"]+=1; item["grams"]+=p["start_units"]/2; item["cost"]+=p["price"]; item["remaining"]+=p["remaining"]/2 if not p["archived"] else 0
+        item["rating"]=max(item["rating"],p["rating"] or 0)
+        ppg=p["price"]*2/p["start_units"]
+        item["price_min"]=ppg if item["price_min"] is None else min(item["price_min"],ppg)
+        item["price_max"]=ppg if item["price_max"] is None else max(item["price_max"],ppg)
+        if p["purchased"]:
+            m=monthly[p["purchased"][:7]]; m["purchase"]+=p["price"]; m["purchased_g"]+=p["start_units"]/2
+        else: unknown_purchases+=p["price"]
+    for e in events:
+        if e["is_usage"]:
+            d=daily[e["day"]]; d[0]+=.5; d[1]+=e["usage_cost"]
+            m=monthly[e["day"][:7]]; m["usage"]+=.5; m["cost"]+=e["usage_cost"]
+    for x in expenses: monthly[x["date"][:7]]["expenses"]+=x["pence"]/100
+    def window(start,end):
+        v=[a for d,a in daily.items() if start<=d<=end]; return sum(a[0] for a in v),sum(a[1] for a in v)
+    first=min([e["day"] for e in events if e["day"]<=iso]+[p["purchased"] for p in products if p["purchased"] and p["purchased"]<=iso]+[iso])
+    tracked=max(1,(today-date.fromisoformat(first)).days+1)
+    avg_days=min(7,tracked)
+    week,week_cost=window((today-timedelta(days=6)).isoformat(),iso)
+    average=week/avg_days
+    today_use,today_cost=window(iso,iso)
+    month_use,month_cost=window(iso[:7]+"-01",iso)
+    year_use,year_cost=window(iso[:4]+"-01-01",iso)
+    all_use,all_cost=window("0000",iso)
+    cycle=next((x for x in cycles if x["start"]<=iso<=x["end"]),None)
+    next_delivery=min([x["delivery"] for x in cycles if x["delivery"]>=iso],default=None)
+    days_to=(date.fromisoformat(next_delivery)-today).days if next_delivery else None
+    cycle_use,cycle_cost=window(cycle["start"],min(iso,cycle["end"])) if cycle else (0,0)
+    cycle_reports=[]
+    for x in cycles:
+        u,cost=window(x["start"],x["end"])
+        attached=[p for p in products if p["cycle_id"]==x["id"]]
+        cycle_reports.append(dict(**x,used=u,usage_cost=cost,ordered=sum(p["start_units"]/2 for p in attached),purchase_cost=sum(p["price"] for p in attached)))
+    flower=sum(p["price"] for p in products); extra=sum(x["pence"] for x in expenses)/100
+    dates=[p["purchased"] for p in products if p["purchased"] and p["purchased"]<=iso]
+    months_active=None
+    if dates:
+        oldest=date.fromisoformat(min(dates)); months_active=(today.year-oldest.year)*12+today.month-oldest.month+1
+    # End-of-period balances are derived only from dated, recorded event snapshots.
+    # Migrated containers have an opening snapshot from the upgrade date, not earlier.
+    by_product=defaultdict(list)
+    for e in events:
+        if e["after_units"] is not None and e["price_snapshot"] is not None and e["start_snapshot"]:
+            by_product[e["product"]].append(e)
+    # Fill calendar gaps since the first recorded month for continuous reporting.
+    if monthly:
+        start_month=date.fromisoformat(min(monthly.keys())+"-01")
+        stop_month=today.replace(day=1)
+        while start_month<=stop_month:
+            monthly[start_month.strftime("%Y-%m")]
+            start_month=(start_month.replace(day=28)+timedelta(days=4)).replace(day=1)
+    annual=defaultdict(lambda:dict(purchase=0.0,purchased_g=0,usage=0.0,cost=0.0,expenses=0.0))
+    for k,m in monthly.items():
+        end_day=min(today,date.fromisoformat(k+"-01").replace(day=monthrange(int(k[:4]),int(k[5:]))[1])).isoformat()
+        known=0; unknown=0; balance=0.; balance_value=0.
+        for p in products:
+            if p["purchased"] and p["purchased"]>end_day: continue
+            matches=[e for e in by_product[p["id"]] if e["day"]<=end_day]
+            if not matches: unknown+=1; continue
+            e=matches[0]; known+=1
+            balance+=e["after_units"]/2; balance_value+=e["price_snapshot"]*e["after_units"]/e["start_snapshot"]
+        m.update(balance=balance if known else None,balance_value=balance_value if known else None,known=known,unknown=unknown)
+        a=annual[k[:4]]
+        for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]+=m[field]
+    return dict(today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
+        catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in products),
+        average=average,avg_days=avg_days,daily_cost=week_cost/avg_days,stock_days=remaining/average if average else None,
+        today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
+        active_count=len(active),container_count=len(products),flower=flower,extra=extra,months_active=months_active,
+        monthly_average=(sum(x["purchase"] for k,x in monthly.items() if k<=iso[:7])/months_active if months_active else None),
+        cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,
+        projected=remaining-average*days_to if days_to is not None and average else None,
+        cycle_reports=cycle_reports,stock_delivery_ratio=(remaining/days_to if days_to else None),
+        month_end_days=monthrange(today.year,today.month)[1]-today.day,
+        year_purchase=sum(x["purchase"] for k,x in monthly.items() if k.startswith(iso[:4]) and k<=iso[:7]),
+        year_expenses=sum(x["expenses"] for k,x in monthly.items() if k.startswith(iso[:4]) and k<=iso[:7]),
+        month_purchase=monthly.get(iso[:7],{}).get("purchase",0),month_expenses=monthly.get(iso[:7],{}).get("expenses",0),
+        legacy=sum(e["is_usage"] and e["kind"]=="legacy" for e in events),
+        reconciliation=sum(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"] for p in products),
+        all_remaining_value=sum(p["price"]*p["remaining"]/p["start_units"] for p in products))
+
+def csv_safe(v):
+    if v is None: return ""
+    if isinstance(v,str) and (v.lstrip().startswith(("=","+","-","@")) or v.startswith(("\t","\r","\n"))): return "'"+v
+    return v
+
+def csv_bytes(headers,rows):
+    out=io.StringIO(newline="")
+    w=csv.writer(out)
+    w.writerow(headers)
+    w.writerows([csv_safe(v) for v in r] for r in rows)
+    return out.getvalue().encode("utf-8-sig")
+
+def grams(v): return None if v is None else v/2
+def cash(v): return None if v is None else f"{v:.2f}"
+
+def transaction_csv(events):
+    return csv_bytes(["Transaction ID","Timestamp UTC","Local date (UK)","Container ID","Product at event","Current product label (reference)",
+        "Event type","Original NFC tag at event","Manufacturer at event","THC % at event","CBD % at event","Batch at event",
+        "Starting grams at event","Previous grams","Change grams (signed)","Remaining grams","Container price GBP at event",
+        "Price per gram GBP at event","Recorded usage cost GBP (signed)","Estimated historical usage cost GBP","Reversed","Reverses transaction ID","Purchase cycle ID at event","Notes"],
+        ((e["id"],e["time"],e["day"],e["product"],e["product_name"],e["display_name"],e["kind"],e["tag_snapshot"],e["manufacturer_snapshot"],
+          e["thc_snapshot"],e["cbd_snapshot"],e["batch_snapshot"],grams(e["start_snapshot"]),grams(e["before_units"]),grams(e["delta"]),
+          grams(e["after_units"]),cash(e["price_snapshot"]),cash(e["price_snapshot"]*2/e["start_snapshot"]) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
+          cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"]) for e in reversed(events)))
+
+def exports(data):
+    products,events,cycles,expenses=data
+    s=summarize(data)
+    result={"transactions.csv":transaction_csv(events)}
+    result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Estimated remaining grams","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
+        ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
+          grams(p["start_units"]),grams(p["remaining"]),grams(p["start_units"]-p["remaining"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),
+          cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]),cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"]) for p in products))
+    result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes"],
+        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"]) for p in products))
+    result["prescriptions.csv"]=csv_bytes(["Cycle ID","Start","End (inclusive)","Next delivery","Allowance grams","Container purchases assigned grams","Recorded cycle usage grams","Purchase value GBP","Recorded usage value GBP","Notes"],
+        ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
+    result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
+    result["monthly_reports.csv"]=csv_bytes(["Month","Dated flower purchases grams","Dated flower purchase expenditure GBP","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)","Other expenses GBP","Total purchase plus expense GBP","Known period-end grams (current month to date)","Known period-end value GBP","Containers with known balance","Containers without known balance"],
+        ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for k,x in s["monthly"].items()))
+    result["annual_reports.csv"]=csv_bytes(["Year","Dated purchases grams","Flower purchase cost GBP","Recorded usage grams","Recorded usage value GBP","Other expenses GBP","Total spend GBP"],
+        ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"])) for k,x in s["annual"].items()))
+    result["daily_reports.csv"]=csv_bytes(["Local date","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)"],
+        ((d,a[0],cash(a[1])) for d,a in sorted(s["daily"].items())))
+    return result
+
+def atomic_write(path,payload):
+    if path.exists() and path.read_bytes() == payload: return
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".csv-")
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(payload); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def maintain():
+    # Serialize refreshes so simultaneous scans cannot publish an older snapshot over a newer one.
+    with maintenance_lock():
+        folder=ROOT/"csv"; folder.mkdir(exist_ok=True,mode=0o700)
+        backups=ROOT/"backups"; backups.mkdir(exist_ok=True,mode=0o700)
+        day=local_today().isoformat()
+        if not (backups/f"{day}.db").exists():
+            atomic_backup(backups/f"{day}.db")
+        # Derive both current CSVs and daily CSV snapshots from a single DB read transaction.
+        with db() as c: result=exports(dataset(c))
+        daily_folder=backups/day; daily_folder.mkdir(exist_ok=True,mode=0o700)
+        for filename,payload in result.items():
+            atomic_write(folder/filename,payload)
+            atomic_write(daily_folder/filename,payload)
+        import shutil
+        for path in sorted(backups.glob("????-??-??.db"))[:-30]: path.unlink()
+        for path in sorted(p for p in backups.glob("????-??-??") if p.is_dir())[:-30]: shutil.rmtree(path)
+
+def filter_events(events):
+    search=request.args.get("q","").strip().casefold(); start=request.args.get("from",""); end=request.args.get("to",""); kind=request.args.get("kind","")
+    return [e for e in events if (not search or search in " ".join(str(e.get(k) or "") for k in ("display_name","tag_snapshot","product","batch_snapshot")).casefold())
+            and (not start or e["day"]>=start) and (not end or e["day"]<=end) and (not kind or e["kind"]==kind)]
+
+@app.get("/export")
+def old_export():
+    return redirect(url_for("download",filename="inventory.csv"))
+
+@app.get("/csv/<filename>")
+def download(filename):
+    with db() as c: data=dataset(c)
+    if filename=="transactions.csv": payload=transaction_csv(filter_events(data[1]))
+    else:
+        payload=exports(data).get(filename)
+        if payload is None: abort(404)
+    return Response(payload,mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="{filename}"'})
+
+@app.get("/backup")
 def backup():
- with tempfile.TemporaryDirectory() as d:
-  path=d+'/backup.db'; snapshot(path)
-  with open(path,'rb') as f: data=f.read()
- return Response(data,mimetype='application/octet-stream',headers={'Content-Disposition':'attachment; filename=tracker.db'})
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d)/"tracker.db"; atomic_backup(p); content=p.read_bytes()
+    return Response(content,mimetype="application/octet-stream",headers={"Content-Disposition":"attachment; filename=tracker.db"})
+
+@app.template_filter("gbp")
+def gbp(v): return "—" if v is None else f"£{v:,.2f}"
+@app.template_filter("g")
+def fmt_g(v): return "—" if v is None else f"{v:,.2f}".rstrip("0").rstrip(".")+"g"
+@app.template_filter("num")
+def fmt_num(v): return "—" if v is None else f"{v:,.1f}"
+@app.template_filter("ukdate")
+def ukdate(v): return date.fromisoformat(v).strftime("%d %b %Y") if v else "Not recorded"
+
+@app.errorhandler(400)
+@app.errorhandler(404)
+@app.errorhandler(409)
+def user_error(e):
+    if request.endpoint=="scan": return jsonify(message=e.description),e.code
+    return render_template("error.html",message=e.description),e.code
+
+@app.get("/")
+def home():
+    tab=request.args.get("tab","overview")
+    if tab not in ("overview","inventory","cycles","finance","catalogue","history","settings"): tab="overview"
+    with db() as c:
+        data=dataset(c)
+        old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
+    products,events,cycles,expenses=data; s=summarize(data)
+    period=request.args.get("period",30,type=int); period=period if period in (7,30,90,365) else 30
+    today=local_today()
+    # Group the longer view by week; underlying CSV retains every daily total.
+    step=7 if period==365 else 1
+    bars=[]
+    for offset in range(period-1,-1,-step):
+        first=today-timedelta(days=offset); last=min(today,first+timedelta(days=step-1))
+        amount=sum(s["daily"].get((first+timedelta(days=i)).isoformat(),[0,0])[0] for i in range((last-first).days+1))
+        bars.append(dict(label=first.strftime("%d %b"),amount=amount))
+    peak=max([1]+[b["amount"] for b in bars])
+    filtered=filter_events(events)
+    page=max(1,request.args.get("page",1,type=int)); pages=max(1,math.ceil(len(filtered)/50)); page=min(page,pages)
+    # A correction is absolute; disallow undo through a subsequent correction.
+    latest_correct={}
+    for e in events:
+        if e["kind"]=="correction": latest_correct.setdefault(e["product"],e["id"])
+    for e in filtered:
+        e["can_undo"]=e["is_usage"] and not e["archived"] and e["id"]>latest_correct.get(e["product"],0)
+    query={k:request.args.get(k,"") for k in ("q","from","to","kind")}
+    suggested_start=today.isoformat(); suggested_end=(today+timedelta(days=27)).isoformat(); suggested_delivery=(today+timedelta(days=28)).isoformat()
+    return render_template("dashboard.html",tab=tab,s=s,products=products,events=filtered[(page-1)*50:page*50],
+        cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
+        suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        legacy_allowance=old_allowance["value"] if old_allowance else None)
+
+if __name__=="__main__":
+    import sys
+    if len(sys.argv)>1 and sys.argv[1]=="maintenance":
+        while True:
+            try: maintain()
+            except Exception: log.exception("Maintenance failed; retrying shortly")
+            time.sleep(60)
+    else: app.run(host="127.0.0.1",port=8080)
