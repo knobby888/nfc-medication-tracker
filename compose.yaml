@@ -1,0 +1,9 @@
+services:
+  tracker:
+    build: .
+    ports:
+      - '8088:8080'
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
