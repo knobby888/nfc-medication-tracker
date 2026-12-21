@@ -128,4 +128,59 @@ class TrackerTests(unittest.TestCase):
                 self.assertEqual(self.scan().json["remaining"],9)
             finally: self.module.ROOT=prior_root;self.module.DB=prior_db
 
+
+    def test_workbook_import_and_assign(self):
+        from openpyxl import Workbook
+        import re
+        workbook=Workbook()
+        sheet=workbook.active
+        sheet.title="info"
+        sheet.append(["Item ","order QTY","Price ","QTY","origional cost","Tried","2nd cost","Good"])
+        sheet.append(["Example flower T28",10,75,6.25,75,2,65,"✓"])
+        sheet.append(["Old flower",10,80,0,80,3,140,"x"])
+        sheet.append(["Legacy flower",10,100,2,100,1,None,None])
+        sheet.append(["Example Oil 10ml",1,30,1,30,1,None,None])
+        buf=io.BytesIO();workbook.save(buf);payload=buf.getvalue()
+        parsed,excluded=self.module.parse_workbook(payload)
+        self.assertEqual(len(parsed),3)
+        self.assertEqual(parsed[0]["remaining"],13)
+        self.assertEqual(parsed[0]["thc"],"28")
+        self.assertEqual(excluded,["Example Oil 10ml"])
+        result=self.client.post("/import/workbook",data={"csrf":self.module.CSRF,"workbook":(io.BytesIO(payload),"test.xlsx")},headers=self.headers)
+        self.assertEqual(result.status_code,200)
+        token=re.search(r'name="token" value="([^"]+)"',result.text).group(1)
+        result=self.client.post("/import/confirm",data={"csrf":self.module.CSRF,"token":token,"selected":["0","1","2"]},headers=self.headers)
+        self.assertEqual(result.status_code,302)
+        products=self.read("SELECT * FROM products ORDER BY id")
+        self.assertEqual(len(products),3)
+        self.assertEqual(products[0]["remaining"],19)
+        self.assertEqual(products[0]["tag"],"jar01")
+        self.assertEqual(products[0]["price"],80)
+        self.assertEqual(products[1]["remaining"],13)
+        self.assertIsNone(products[1]["tag"])
+        self.assertEqual(products[2]["remaining"],0)
+        self.assertEqual(self.post("/assign/"+str(products[1]["id"]),tag="jar01").status_code,409)
+        self.assertEqual(self.post("/assign/"+str(products[1]["id"]),tag="jar02").status_code,302)
+        self.assertEqual(self.scan("jar02").json["remaining"],6)
+        self.assertEqual(self.post("/assign/"+str(products[1]["id"]),tag="jar03").status_code,409)
+        self.client.post("/import/confirm",data={"csrf":self.module.CSRF,"token":token,"selected":["0","1","2"]},headers=self.headers)
+        self.assertEqual(len(self.read("SELECT * FROM products")),3)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE tag='jar02'")[0]["remaining"],12)
+        with self.module.db() as c: data=self.module.dataset(c)
+        summary=self.module.summarize(data)
+        self.assertEqual(summary["flower"],80)
+        self.assertEqual(summary["purchase_count"],1)
+        self.assertEqual(summary["remaining"],15.5)
+        self.assertTrue((self.root/"csv"/"workbook_reference.csv").exists())
+        self.assertEqual(self.client.get("/?tab=inventory",headers=self.headers).status_code,200)
+        self.module.migrate()
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='opening'")),3)
+
+    def test_optional_tag_registration(self):
+        self.assertEqual(self.post("/add",name="Untaged A",price="80").status_code,302)
+        self.assertEqual(self.post("/add",name="Untaged B",price="80").status_code,302)
+        self.assertEqual(len(self.read("SELECT * FROM products WHERE tag IS NULL")),2)
+        self.module.migrate()
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='opening'")),1)
+
 if __name__=="__main__": unittest.main()

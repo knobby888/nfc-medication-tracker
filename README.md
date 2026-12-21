@@ -57,8 +57,16 @@ Local trusted LAN only. Plain HTTP is not encrypted. Never port-forward or expos
 ## Testing
 
 ```sh
-python -m pip install Flask==3.1.2 gunicorn==23.0.0 tzdata
+python -m pip install Flask==3.1.2 gunicorn==23.0.0 tzdata openpyxl==3.1.5 defusedxml==0.7.1
 python -m unittest -v test_tracker.py
 ```
 
 The tests use temporary databases and synthetic products. They cover both previous schemas, scan authentication and compatibility, duplicate concurrency, reversal, correction, reuse, report exports, and views.
+
+## Import existing workbook and assign tags later
+
+On the Containers page, choose **Import your Excel stock list**, upload your .xlsx workbook locally, review the list and confirm the selected rows. The importer recognises the original `info` sheet columns: Item, order QTY, Price, QTY, original cost, Tried, 2nd cost and Good. Non-flower names matching vape/oil/cartridge/accessory/placeholder patterns are excluded; check the preview for ambiguous names. Quantities round half-up to the nearest 0.5g, with 10g container capacity. Positive opening stock is valued from the sheet's price/quantity ratio when available; historical original cost is a reference for empty entries. Dates, manufacturer, batch and CBD values absent from the sheet are not invented. THC is copied only from the T-number in a product name.
+
+Imports are idempotent by product name (case-insensitive). Existing containers retain their balance, price and assigned tag. Imported opening balances do not create fictional purchase or usage records; original sheet figures are kept as workbook references and exported in `data/csv/workbook_reference.csv`. Empty historical entries remain at zero. Use "New 10g container" to register an actual newly received purchase without changing an historical record.
+
+Enter a tag name in the **Assign NFC tags** table. It must match your iPhone Shortcut's JSON tag value. The app rejects duplicate active tag names and does not deduct stock when you assign one. The existing scan API is unchanged. You can also manually register a container without a tag and assign it later. The workbook is parsed on the Pi, not sent to third-party services; only selected data is saved in the local database. Never commit the workbook or exports to GitHub.

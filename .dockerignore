@@ -5,3 +5,6 @@ __pycache__/
 *.db
 *.csv
 *.v1
+*.xlsx
+*.xls
+*.xlsm

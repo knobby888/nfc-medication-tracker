@@ -1,13 +1,14 @@
 """Local flower inventory. Weights are integer half-gram units; timestamps are UTC."""
-import csv, io, os, sqlite3, hmac, hashlib, math, tempfile, time, fcntl, logging
+import csv, io, os, sqlite3, hmac, hashlib, math, tempfile, time, fcntl, logging, json, re, zipfile
 from collections import defaultdict
 from contextlib import contextmanager, closing
 from datetime import date, datetime, timedelta, timezone
 from calendar import monthrange
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from flask import Flask, request, redirect, render_template, jsonify, Response, abort, url_for, flash
+from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 app = Flask(__name__)
 ROOT = Path(os.environ.get("TRACKER_DATA", "/data"))
@@ -17,7 +18,7 @@ KEY = os.environ["SCAN_KEY"]
 PASSWORD = os.environ["ADMIN_PASSWORD"]
 CSRF = hmac.new(PASSWORD.encode(), b"tracker-v2-form:" + KEY.encode(), hashlib.sha256).hexdigest()
 app.secret_key = hmac.new(PASSWORD.encode(), b"tracker-session:" + KEY.encode(), hashlib.sha256).digest()
-app.config.update(MAX_CONTENT_LENGTH=128*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
+app.config.update(MAX_CONTENT_LENGTH=4*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
 TZ = ZoneInfo("Europe/London")
 log = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ def migrate():
                 "products": {"archived":"INTEGER DEFAULT 0", "original_tag":"TEXT", "manufacturer":"TEXT DEFAULT ''",
                              "thc":"TEXT DEFAULT ''", "cbd":"TEXT DEFAULT ''", "batch":"TEXT DEFAULT ''",
                              "rating":"INTEGER DEFAULT 0", "notes":"TEXT DEFAULT ''", "purchased":"TEXT", "cycle_id":"INTEGER",
-                             "start_units":"INTEGER DEFAULT 20"},
+                             "start_units":"INTEGER DEFAULT 20", "import_opening":"INTEGER DEFAULT 0", "workbook_ref":"TEXT"},
                 "events": {"kind":"TEXT DEFAULT 'legacy'", "cost":"REAL", "before_units":"INTEGER", "after_units":"INTEGER",
                            "product_name":"TEXT", "tag_snapshot":"TEXT", "price_snapshot":"REAL", "manufacturer_snapshot":"TEXT",
                            "thc_snapshot":"TEXT", "cbd_snapshot":"TEXT", "batch_snapshot":"TEXT", "reverses":"INTEGER",
@@ -85,7 +86,7 @@ def migrate():
             c.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY,start TEXT NOT NULL,end TEXT NOT NULL,delivery TEXT NOT NULL,allowance_units INTEGER,notes TEXT DEFAULT '')")
             c.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,date TEXT NOT NULL,category TEXT NOT NULL,description TEXT NOT NULL,pence INTEGER NOT NULL)")
             c.execute("CREATE INDEX IF NOT EXISTS events_product_time ON events(product,time)")
-            for p in c.execute("SELECT id,tag,archived FROM products WHERE original_tag IS NULL").fetchall():
+            for p in c.execute("SELECT id,tag,archived FROM products WHERE original_tag IS NULL AND tag IS NOT NULL").fetchall():
                 tag = p["tag"]
                 if p["archived"] and tag and tag.startswith(f"archived:{p['id']}:"):
                     tag = tag.split(":",2)[2]
@@ -183,8 +184,8 @@ def product_fields(c):
 
 @app.post("/add")
 def add():
-    tag=clean("tag",120,True)
-    if tag.startswith("archived:"): abort(400, "Reserved tag prefix")
+    tag=clean("tag",120) or None
+    if tag and tag.startswith("archived:"): abort(400, "Reserved tag prefix")
     starting=20 # All new containers are 10g, in half-gram units.
     try:
         with db(True) as c:
@@ -196,6 +197,138 @@ def add():
             record(c,p,"registered",starting,0,starting,detail="New container")
     except sqlite3.IntegrityError: abort(409,"Tag already assigned. Archive the empty container first.")
     flash("10g container registered.")
+    return redirect(url_for("home",tab="inventory"))
+
+@app.post("/assign/<int:ident>")
+def assign_tag(ident):
+    tag=clean("tag",120,True)
+    if tag.startswith("archived:"): abort(400,"Reserved tag prefix")
+    try:
+        with db(True) as c:
+            p=get_product(c,ident)
+            if p["tag"]: abort(409,"This container already has a tag")
+            c.execute("UPDATE products SET tag=?,original_tag=? WHERE id=?",(tag,tag,ident))
+            p=get_product(c,ident)
+            record(c,p,"tag_assigned",0,p["remaining"],p["remaining"],detail="NFC tag assigned; balance unchanged")
+    except sqlite3.IntegrityError: abort(409,"Tag already assigned to another container")
+    flash(f"Tag {tag} assigned.")
+    return redirect(url_for("home",tab="inventory"))
+
+def import_number(value,field,optional=False):
+    if value is None or value=="": 
+        if optional: return None
+        raise ValueError(f"Missing {field}")
+    try: n=Decimal(str(value))
+    except InvalidOperation: raise ValueError(f"Invalid {field}")
+    if not n.is_finite() or n<0 or n>100000: raise ValueError(f"Invalid {field}")
+    return n
+
+def parse_workbook(payload):
+    # Bound the compressed and expanded file size before parsing XLSX.
+    from openpyxl import load_workbook
+    import warnings
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        infos=archive.infolist()
+        if len(infos)>1000 or sum(x.file_size for x in infos)>32*1024*1024:
+            raise ValueError("Workbook is too large")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore",UserWarning)
+        w=load_workbook(io.BytesIO(payload),read_only=True,data_only=True,keep_links=False)
+    try:
+        sheet=next((w[x] for x in w.sheetnames if x.strip().casefold()=="info"),None)
+        if sheet is None: raise ValueError("Workbook must contain an info sheet")
+        rows=sheet.iter_rows(min_col=1,max_col=8,max_row=5000,values_only=True)
+        headers=[str(x or "").strip().casefold() for x in next(rows)]
+        if headers[:4]!=["item","order qty","price","qty"] or headers[4] not in ("origional cost","original cost"):
+            raise ValueError("The info sheet does not match the expected Item / order QTY / Price / QTY / original cost layout")
+        parsed=[]; excluded=[]; seen=set()
+        for line,values in enumerate(rows,2):
+            if values[0] is None or not str(values[0]).strip(): continue
+            name=str(values[0]).strip()
+            if name.casefold() in ("db","delivery","total") or re.search(r"\b(?:battery|oil|vape|cartridge|cart|rosin|[0-9]+\s*ml)\b",name,re.I):
+                excluded.append(name); continue
+            if len(name)>120 or name.casefold() in seen:
+                raise ValueError(f"Duplicate or invalid product name on row {line}")
+            seen.add(name.casefold())
+            qty=import_number(values[3],f"remaining weight on row {line}")
+            if qty>10: raise ValueError(f"Row {line}: more than 10g remaining; split into separate containers first")
+            order=import_number(values[1],f"order quantity on row {line}",True)
+            current=import_number(values[2],f"price on row {line}",True)
+            original=import_number(values[4],f"original cost on row {line}",True)
+            tried=import_number(values[5],f"tried count on row {line}",True)
+            repeat=import_number(values[6],f"repeat cost on row {line}",True)
+            good=str(values[7] or "").strip()[:30]
+            rounded=int((qty*2).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+            # The spreadsheet uses C/B for current valuation. For old zero-stock
+            # entries retain original price as reference, not a recorded purchase.
+            if rounded and order and current is not None:
+                price=(10*current/order).quantize(Decimal(".01"),rounding=ROUND_HALF_UP)
+                basis="Current spreadsheet price ÷ order quantity × 10g"
+            else:
+                price=original if original is not None else (current or Decimal(0))
+                price=price.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)
+                basis="Historical original cost reference (not a new purchase)"
+            if price>100000: raise ValueError(f"Row {line}: valuation too high")
+            match=re.search(r"\bT(\d{1,2})(?:\b|$)",name,re.I)
+            thc=match.group(1) if match else ""
+            ref={"row":line,"order_qty":str(order) if order is not None else "", "current_price":str(current) if current is not None else "",
+                 "raw_remaining":str(qty),"original_cost":str(original) if original is not None else "",
+                 "tried":str(tried) if tried is not None else "", "repeat_cost":str(repeat) if repeat is not None else "",
+                 "good":good,"valuation_basis":basis}
+            parsed.append(dict(name=name,remaining=rounded,price=float(price),thc=thc,reference=ref))
+        if not parsed: raise ValueError("No flower rows found")
+        if len(parsed)>500: raise ValueError("At most 500 rows per workbook")
+        return parsed,excluded
+    finally: w.close()
+
+def importer():
+    return URLSafeTimedSerializer(app.secret_key,salt="local-workbook-import-v1")
+
+@app.post("/import/workbook")
+def import_workbook():
+    upload=request.files.get("workbook")
+    if not upload or not upload.filename.lower().endswith(".xlsx"): abort(400,"Choose an Excel .xlsx workbook")
+    try: rows,excluded=parse_workbook(upload.read())
+    except (ValueError,zipfile.BadZipFile,KeyError,StopIteration) as e: abort(400,str(e))
+    except Exception:
+        app.logger.exception("Workbook could not be read")
+        abort(400,"Workbook could not be read. Check the info sheet and cached numeric values.")
+    with db() as c: existing={r["name"].strip().casefold() for r in c.execute("SELECT name FROM products")}
+    return render_template("import_preview.html",rows=rows,excluded=excluded,csrf=CSRF,
+        token=importer().dumps(rows),existing=existing,total=sum(r["remaining"] for r in rows)/2)
+
+@app.post("/import/confirm")
+def confirm_import():
+    try: rows=importer().loads(request.form.get("token",""),max_age=1800)
+    except BadSignature: abort(400,"Import preview expired or invalid; upload the workbook again")
+    chosen=set(request.form.getlist("selected"))
+    added=attached=skipped=0
+    with db(True) as c:
+        existing=defaultdict(list)
+        for p in c.execute("SELECT * FROM products ORDER BY archived,id DESC"):
+            existing[p["name"].strip().casefold()].append(dict(p))
+        for i,row in enumerate(rows):
+            if str(i) not in chosen: continue
+            ref=json.dumps(row["reference"],ensure_ascii=False)
+            matches=existing.get(row["name"].casefold(),[])
+            if matches:
+                # Preserve already-registered weights, price, purchase chronology and tags.
+                if len(matches)==1 and not matches[0]["workbook_ref"]:
+                    p=matches[0]
+                    c.execute("UPDATE products SET workbook_ref=?,thc=CASE WHEN COALESCE(thc,'')='' THEN ? ELSE thc END WHERE id=?",
+                              (ref,row["thc"],p["id"]))
+                    p=get_product(c,p["id"],False)
+                    record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Workbook reference attached; stock and tag preserved")
+                    attached+=1
+                else: skipped+=1
+                continue
+            ident=c.execute("""INSERT INTO products(tag,original_tag,name,remaining,price,start_units,thc,import_opening,workbook_ref)
+                VALUES(NULL,NULL,?,?,?,?,?,1,?)""",(row["name"],row["remaining"],row["price"],20,row["thc"],ref)).lastrowid
+            p=get_product(c,ident)
+            record(c,p,"opening",0,None,p["remaining"],detail="Workbook opening stock (rounded to nearest 0.5g); no purchase or prior usage inferred")
+            existing[row["name"].casefold()].append(p)
+            added+=1
+    flash(f"Imported {added} unassigned containers; attached reference to {attached} existing; skipped {skipped} already listed.")
     return redirect(url_for("home",tab="inventory"))
 
 @app.post("/edit/<int:ident>")
@@ -228,7 +361,7 @@ def deduct(field, value, kind):
 @app.post("/scan")
 def scan():
     data=request.get_json(silent=True)
-    if not isinstance(data,dict) or not isinstance(data.get("tag"),str): return jsonify(message="Invalid tag"),400
+    if not isinstance(data,dict) or not isinstance(data.get("tag"),str) or not data["tag"].strip(): return jsonify(message="Invalid tag"),400
     result,status=deduct("tag",data["tag"],"scan")
     return jsonify(result),status
 
@@ -269,8 +402,8 @@ def archive(ident):
     with db(True) as c:
         p=get_product(c,ident)
         if p["remaining"]!=0: abort(409,"Only empty containers can be archived")
-        record(c,p,"archive",0,0,0,detail="NFC tag released")
-        c.execute("UPDATE products SET archived=1,tag=? WHERE id=?",(f"archived:{ident}:{p['tag']}",ident))
+        record(c,p,"archive",0,0,0,detail="NFC tag released" if p["tag"] else "Unassigned container archived")
+        c.execute("UPDATE products SET archived=1,tag=?,original_tag=COALESCE(original_tag,'') WHERE id=?",(f"archived:{ident}:{p['tag'] or ''}",ident))
     flash("Archived. Register a new container using the same tag to reuse your iPhone automation.")
     return redirect(url_for("home",tab="inventory"))
 
@@ -321,17 +454,19 @@ def dataset(c):
         e["estimated_cost"]=e["is_usage"] and e["cost"] is None
         e["archived"]=p.get("archived",0)
     for p in products:
+        p["ref"]=json.loads(p["workbook_ref"]) if p["workbook_ref"] else None
         measured=next((e for e in events if e["product"]==p["id"] and e["kind"]=="correction" and e["after_units"] is not None),None)
         last=next((e for e in events if e["product"]==p["id"] and e["kind"] in ("scan","manual","correction","undo","legacy") and (e["delta"]!=0 or e["kind"]=="correction")),None)
         p["measured_units"]=measured["after_units"] if measured else None
         p["measured_time"]=measured["time"] if measured else None
-        p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else "Estimated"
+        p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else ("Imported estimate" if p["import_opening"] and not last else "Estimated")
     return products,events,cycles,expenses
 
 def summarize(data):
     products,events,cycles,expenses=data
     today=local_today(); iso=today.isoformat()
     active=[p for p in products if not p["archived"]]
+    purchases=[p for p in products if not p["import_opening"]]
     remaining=sum(p["remaining"]/2 for p in active)
     value=sum(p["price"]*p["remaining"]/p["start_units"] for p in active)
     daily=defaultdict(lambda:[0,0.0])
@@ -341,11 +476,14 @@ def summarize(data):
     for p in products:
         k=p["name"].casefold()
         item=catalog.setdefault(k,dict(name=p["name"],count=0,grams=0,cost=0,remaining=0,rating=0,manufacturer=p["manufacturer"],price_min=None,price_max=None))
-        item["count"]+=1; item["grams"]+=p["start_units"]/2; item["cost"]+=p["price"]; item["remaining"]+=p["remaining"]/2 if not p["archived"] else 0
+        if not p["import_opening"]:
+            item["count"]+=1; item["grams"]+=p["start_units"]/2; item["cost"]+=p["price"]
+        item["remaining"]+=p["remaining"]/2 if not p["archived"] else 0
         item["rating"]=max(item["rating"],p["rating"] or 0)
         ppg=p["price"]*2/p["start_units"]
         item["price_min"]=ppg if item["price_min"] is None else min(item["price_min"],ppg)
         item["price_max"]=ppg if item["price_max"] is None else max(item["price_max"],ppg)
+        if p["import_opening"]: continue
         if p["purchased"]:
             m=monthly[p["purchased"][:7]]; m["purchase"]+=p["price"]; m["purchased_g"]+=p["start_units"]/2
         else: unknown_purchases+=p["price"]
@@ -372,10 +510,10 @@ def summarize(data):
     cycle_reports=[]
     for x in cycles:
         u,cost=window(x["start"],x["end"])
-        attached=[p for p in products if p["cycle_id"]==x["id"]]
+        attached=[p for p in purchases if p["cycle_id"]==x["id"]]
         cycle_reports.append(dict(**x,used=u,usage_cost=cost,ordered=sum(p["start_units"]/2 for p in attached),purchase_cost=sum(p["price"] for p in attached)))
-    flower=sum(p["price"] for p in products); extra=sum(x["pence"] for x in expenses)/100
-    dates=[p["purchased"] for p in products if p["purchased"] and p["purchased"]<=iso]
+    flower=sum(p["price"] for p in purchases); extra=sum(x["pence"] for x in expenses)/100
+    dates=[p["purchased"] for p in purchases if p["purchased"] and p["purchased"]<=iso]
     months_active=None
     if dates:
         oldest=date.fromisoformat(min(dates)); months_active=(today.year-oldest.year)*12+today.month-oldest.month+1
@@ -408,10 +546,10 @@ def summarize(data):
         for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]+=m[field]
     finance_bars=[dict(label=k,amount=m["purchase"]+m["expenses"]) for k,m in sorted(monthly.items())[-12:]]
     return dict(finance_bars=finance_bars,finance_peak=max([1]+[b["amount"] for b in finance_bars]),today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
-        catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in products),
+        catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()),repeat_count=max(0,len(purchases)-len({p["name"].casefold() for p in purchases})), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in purchases),
         average=average,avg_days=avg_days,daily_cost=week_cost/avg_days,stock_days=remaining/average if average else None,
         today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
-        active_count=len(active),container_count=len(products),flower=flower,extra=extra,months_active=months_active,
+        active_count=len(active),container_count=len(products),purchase_count=len(purchases),unassigned_count=sum(not p["tag"] for p in active),import_count=sum(p["import_opening"] for p in products),ledger_value=sum(p["price"] for p in purchases)+sum(p["price"]*p["remaining"]/p["start_units"] for p in products if p["import_opening"]),flower=flower,extra=extra,months_active=months_active,
         monthly_average=(sum(x["purchase"] for k,x in monthly.items() if k<=iso[:7])/months_active if months_active else None),
         cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,
         projected=remaining-average*days_to if days_to is not None and average else None,
@@ -421,7 +559,7 @@ def summarize(data):
         year_expenses=sum(x["expenses"] for k,x in monthly.items() if k.startswith(iso[:4]) and k<=iso[:7]),
         month_purchase=monthly.get(iso[:7],{}).get("purchase",0),month_expenses=monthly.get(iso[:7],{}).get("expenses",0),
         legacy=sum(e["is_usage"] and e["kind"]=="legacy" for e in events),
-        reconciliation=sum(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"] for p in products),
+        reconciliation=sum(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"] for p in purchases),
         all_remaining_value=sum(p["price"]*p["remaining"]/p["start_units"] for p in products))
 
 def csv_safe(v):
@@ -455,10 +593,11 @@ def exports(data):
     result={"transactions.csv":transaction_csv(events)}
     result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Remaining grams","Balance basis","Last measured grams","Last measurement UTC","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
-          grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),
-          cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]),cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"]) for p in products))
+          grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]) if not p["import_opening"] else None,cash(p["price"]),cash(p["price"]*2/p["start_units"]),
+          cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]) if not p["import_opening"] else None,cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"]) for p in products))
     result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes"],
-        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"]) for p in products))
+        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"]) for p in products if not p["import_opening"]))
+    result["workbook_reference.csv"]=csv_bytes(["Container ID","Product","Source row","Order QTY","Price GBP","Original remaining grams","Original cost GBP","Tried","Second cost GBP","Good","Opening valuation basis"],((p["id"],p["name"],p["ref"]["row"],p["ref"]["order_qty"],p["ref"]["current_price"],p["ref"]["raw_remaining"],p["ref"]["original_cost"],p["ref"]["tried"],p["ref"]["repeat_cost"],p["ref"]["good"],p["ref"]["valuation_basis"]) for p in products if p["ref"]))
     result["prescriptions.csv"]=csv_bytes(["Cycle ID","Start","End (inclusive)","Next delivery","Allowance grams","Container purchases assigned grams","Recorded cycle usage grams","Purchase value GBP","Recorded usage value GBP","Notes"],
         ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
     result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
@@ -566,10 +705,14 @@ def home():
         e["can_undo"]=e["is_usage"] and not e["archived"] and e["id"]>latest_correct.get(e["product"],0)
     query={k:request.args.get(k,"") for k in ("q","from","to","kind")}
     suggested_start=today.isoformat(); suggested_end=(today+timedelta(days=27)).isoformat(); suggested_delivery=(today+timedelta(days=28)).isoformat()
-    return render_template("dashboard.html",tab=tab,s=s,products=products,events=filtered[(page-1)*50:page*50],
+    template_id=request.args.get("template",type=int)
+    source_product=next((p for p in products if p["id"]==template_id),None)
+    new_defaults={k:source_product[k] for k in ("name","manufacturer","thc","cbd","batch","rating","price")} if source_product else {}
+    if new_defaults: new_defaults.update(batch="",purchased=s["today"],notes="")
+    return render_template("dashboard.html",tab=tab,s=s,products=products,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None)
 
 if __name__=="__main__":

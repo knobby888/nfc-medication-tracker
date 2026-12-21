@@ -1,3 +1,10 @@
 .env
 data/
 __pycache__/
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.db
+*.db-wal
+*.db-shm
