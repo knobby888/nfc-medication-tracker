@@ -30,7 +30,18 @@
 <main><header><div><p class="eyebrow">{{s.today|ukdate}}</p><h1>{{{'overview':'Overview','inventory':'Containers','cycles':'Prescription cycles','finance':'Finances','catalogue':'Product catalogue','history':'Transaction history','settings':'NFC & backups'}[tab]}}</h1></div><div class="header-actions"><button class="quiet theme-button mobile-theme" type="button" aria-label="Toggle theme">◐</button><a class="primary" href="{{url_for('home',tab='inventory')}}#new">+ New container</a></div></header>
 {% for category,message in get_flashed_messages(with_categories=true) %}<div class="notice {{category}}">{{message}}</div>{% endfor %}
 {% if tab=='overview' %}
-<div class="hero"><div><p class="eyebrow">Current inventory</p><h2>{{s.remaining|g}}</h2><p>{{s.active_count}} active containers · {{s.value|gbp}} remaining value</p><a class="ghost" href="{{url_for('home',tab='inventory')}}">View containers ›</a></div><div class="delivery"><p class="eyebrow">Next delivery</p><strong>{{s.days_to if s.days_to is not none else '—'}}{% if s.days_to is not none %} <span>days</span>{% endif %}</strong><p>{{s.next_delivery|ukdate if s.next_delivery else 'Set a delivery date'}}</p><a href="{{url_for('home',tab='cycles')}}">Manage prescription ›</a></div></div>
+{% set stocked = products|selectattr('archived','equalto',0)|selectattr('remaining','gt',0)|sort(attribute='name')|sort(attribute='remaining',reverse=true) %}
+<div class="hero"><div><p class="eyebrow">Current inventory</p><h2>{{s.remaining|g}}</h2><p>{{stocked|length}} container{{"s" if stocked|length!=1 else ""}} with stock · {{s.value|gbp}} remaining value</p><a class="ghost" href="{{url_for('home',tab='inventory')}}">View containers ›</a></div><div class="delivery"><p class="eyebrow">Next delivery</p><strong>{{s.days_to if s.days_to is not none else '—'}}{% if s.days_to is not none %} <span>days</span>{% endif %}</strong><p>{{s.next_delivery|ukdate if s.next_delivery else 'Set a delivery date'}}</p><a href="{{url_for('home',tab='cycles')}}">Manage prescription ›</a></div></div>
+<section class="panel" id="stocked-containers" aria-labelledby="stocked-heading">
+<div class="sectionhead"><div><h2 id="stocked-heading">Containers with stock</h2><p>{{stocked|length}} container{{"s" if stocked|length!=1 else ""}} · {{s.remaining|g}} remaining</p></div><a href="{{url_for('home',tab='inventory')}}">Manage containers ›</a></div>
+{% if stocked %}<div class="stockgrid">{% for p in stocked %}
+<a class="stockcard" data-stock-id="{{p.id}}" href="{{url_for('home',tab='inventory')}}#container-{{p.id}}">
+<div class="stockcardhead"><h3>{{p.name}}</h3><span class="status {{'low' if p.remaining<=4 else ''}}">{{'Low stock' if p.remaining<=4 else 'In stock'}}</span></div>
+<div class="stockbalance"><strong>{{(p.remaining/2)|g}}</strong><span> / {{(p.start_units/2)|g}}</span></div>
+<progress max="{{p.start_units}}" value="{{p.remaining}}" aria-label="{{p.name}} remaining stock"></progress>
+<div class="stockcardfoot"><span>{{p.tag or 'Awaiting NFC tag'}}{% if p.thc %} · {{p.thc}}% THC{% endif %}</span><strong>{{(p.price*p.remaining/p.start_units)|gbp}}</strong></div>
+</a>{% endfor %}</div>{% else %}<p>No containers currently contain stock. <a href="{{url_for('home',tab='inventory')}}">Register or import containers</a> to get started.</p>{% endif %}
+</section>
 <div class="metrics">
 {{metric('Recorded today',s.today_use|g,'Net of reversals')}}
 {{metric('Last 7 days',s.week|g)}}

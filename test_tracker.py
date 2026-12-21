@@ -183,4 +183,31 @@ class TrackerTests(unittest.TestCase):
         self.module.migrate()
         self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='opening'")),1)
 
+
+    def test_overview_only_shows_stocked_containers(self):
+        self.assertEqual(self.post("/add",name="Unassigned stocked",price="50").status_code,302)
+        self.assertEqual(self.post("/add",name="Empty flower",tag="jar02",price="60").status_code,302)
+        self.assertEqual(self.post("/add",name="Archived flower",tag="jar03",price="70").status_code,302)
+        empty_id=self.read("SELECT id FROM products WHERE name='Empty flower'")[0]["id"]
+        archived_id=self.read("SELECT id FROM products WHERE name='Archived flower'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{empty_id}",grams="0").status_code,302)
+        self.assertEqual(self.post(f"/correct/{archived_id}",grams="0").status_code,302)
+        self.assertEqual(self.post(f"/archive/{archived_id}").status_code,302)
+        self.assertEqual(self.post("/correct/1",grams="0.5").status_code,302)
+        r=self.client.get("/?tab=overview",headers=self.headers)
+        self.assertEqual(r.status_code,200)
+        html=r.text
+        self.assertIn("2 containers with stock",html)
+        self.assertIn("Unassigned stocked",html)
+        self.assertIn("Awaiting NFC tag",html)
+        self.assertIn('data-stock-id="1"',html)
+        self.assertNotIn(f'data-stock-id="{empty_id}"',html)
+        self.assertNotIn(f'data-stock-id="{archived_id}"',html)
+        self.assertNotIn("Empty flower",html)
+        self.assertNotIn("Archived flower",html)
+        self.assertEqual(self.scan().json["remaining"],0)
+        html=self.client.get("/?tab=overview",headers=self.headers).text
+        self.assertNotIn('data-stock-id="1"',html)
+        self.assertIn("1 container with stock",html)
+
 if __name__=="__main__": unittest.main()
