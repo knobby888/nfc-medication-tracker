@@ -26,7 +26,9 @@ console.log("Live clock and fractional forecast tests passed.");
   const boot={textContent:JSON.stringify(old),dataset:{poll:"yes",statusUrl:"/live-status"}};
   const status={textContent:"",dataset:{}},seconds={textContent:""},
     days={textContent:""},average={textContent:"",dataset:{liveValue:"average"}},
-    heroAverage={textContent:"",dataset:{liveValue:"average"}};
+    heroAverage={textContent:"",dataset:{liveValue:"average"}},
+    projected={textContent:"",dataset:{liveValue:"projected"}},
+    heroProjected={textContent:"",dataset:{liveValue:"projected"}};
   const unsaved={value:"Unsaved value"};
   let replaced=0,ms=0,polls=0,htmlRequests=0;
   const region={id:"live-overview-hero",querySelectorAll:()=>[],replaceWith:()=>{replaced++;}};
@@ -37,7 +39,7 @@ console.log("Live clock and fractional forecast tests passed.");
     getElementById:id=>id==="live-clock"?boot:id==="live-status"?status:null,
     querySelectorAll:selector=>({
       "[data-live-days]":[days],"[data-live-time]":[seconds],
-      "[data-live-value]":[average,heroAverage],"[data-live-stock]":[],"[data-live-region][id]":[region]
+      "[data-live-value]":[average,heroAverage,projected,heroProjected],"[data-live-stock]":[],"[data-live-region][id]":[region]
     }[selector]||[])
   };
   const context={document,window:{addEventListener:()=>{}},location:{pathname:"/",search:""},
@@ -61,6 +63,8 @@ console.log("Live clock and fractional forecast tests passed.");
   assert.equal(unsaved.value,"Unsaved value");
   assert.equal(average.textContent,"1g");
   assert.equal(heroAverage.textContent,average.textContent);
+  assert.equal(projected.textContent,"2g");
+  assert.equal(heroProjected.textContent,projected.textContent);
   console.log("Simulated dashboard polling, clock ticks and read-only fragment refresh passed.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
 

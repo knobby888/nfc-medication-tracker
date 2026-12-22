@@ -722,6 +722,15 @@ class TrackerTests(unittest.TestCase):
         self.assertIn('<span>Daily recorded average</span><strong data-live-value="average">0.05g</strong>',hero)
         self.assertNotIn("Cycle purchases",hero)
         self.assertEqual(resp.text.count('data-live-value="average">0.05g'),2)
+        projected=self.module.fmt_g(max(0,values["projected"]))
+        self.assertIn(f'<span>Stock at next delivery</span><strong data-live-value="projected">{projected}</strong>',hero)
+        self.assertEqual(resp.text.count(f'data-live-value="projected">{projected}'),2)
+        # The compact tile follows the existing estimate for shortages and missing observations.
+        with self.module.db(True) as c:
+            c.execute("UPDATE products SET remaining=1 WHERE id=1")
+        self.assertIn('<span>Stock at next delivery</span><strong data-live-value="projected">0g</strong>',self.client.get("/").text)
+        self.module.now=lambda:datetime(2030,1,6,13,0,tzinfo=timezone.utc)
+        self.assertIn('<span>Stock at next delivery</span><strong data-live-value="projected">—</strong>',self.client.get("/").text)
 
     def test_live_status_detects_scans_and_midnight_rollover(self):
         from datetime import datetime, timezone
@@ -1208,8 +1217,10 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("Previous expense records",html)
         overview=self.client.get("/",headers=self.headers).text
         hero=overview.split('id="live-overview-hero"',1)[1].split('<section class="panel" id="stocked-containers"',1)[0]
-        for label in ("Remaining stock value","Daily recorded average","Daily recorded cost","Cycle usage value","Recorded today","Used this cycle",'data-live-value="average"'):
+        for label in ("Stock at next delivery","Daily recorded average","Daily recorded cost","Cycle usage value","Recorded today","Used this cycle",'data-live-value="average"','data-live-value="projected"'):
             self.assertIn(label,hero)
+        self.assertNotIn("Remaining stock value",hero)
+        self.assertIn("Current remaining stock value",html)
         self.assertNotIn("Cycle purchases",hero)
         self.assertNotIn("?tab=finance#cycle-medication-purchases",hero)
         self.assertNotIn("Cycle total spend",hero)
