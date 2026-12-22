@@ -717,34 +717,39 @@ def scheduled_cycles(anchor,today,daily,purchases,manual_cycles,expenses=()):
             n=(d-start).days//28
             usage_by_index[n][0]+=amounts[0]
             usage_by_index[n][1]+=amounts[1]
-    purchase_by_index=defaultdict(lambda:[0,0.0])
+    purchase_by_index=defaultdict(list)
     for p in purchases:
         if p["purchased"]:
             d=date.fromisoformat(p["purchased"])
             if start<=d<=today:
                 n=(d-start).days//28
-                purchase_by_index[n][0]+=p["start_units"]/2
-                purchase_by_index[n][1]+=p["price"]
-    expenses_by_index=defaultdict(float)
+                purchase_by_index[n].append(dict(id=p["id"],date=p["purchased"],name=p["name"],grams=p["start_units"]/2,price=p["price"]))
+    expenses_by_index=defaultdict(list)
     for x in expenses:
         d=date.fromisoformat(x["date"])
-        if start<=d<=today: expenses_by_index[(d-start).days//28]+=x["pence"]/100
+        if start<=d<=today:
+            expenses_by_index[(d-start).days//28].append(dict(id=x["id"],date=x["date"],category=x["category"],description=x["description"],pence=x["pence"]))
     exact_allowances={(c["start"],c["end"]):c["allowance_units"] for c in manual_cycles}
     rows=[]
     for n in range(max(4,current_index+5)):
         first=start+timedelta(days=n*28); last=first+timedelta(days=27)
         status="Previous" if last<today else "Current" if first<=today else "Upcoming"
         start_iso=first.isoformat(); end_iso=last.isoformat()
-        used,cost=usage_by_index[n]; ordered,spend=purchase_by_index[n]
+        used,cost=usage_by_index[n]
+        purchase_items=sorted(purchase_by_index[n],key=lambda p:(p["date"],p["id"]))
+        expense_items=sorted(expenses_by_index[n],key=lambda x:(x["date"],x["id"]))
+        ordered=sum(p["grams"] for p in purchase_items)
+        spend=sum(p["price"] for p in purchase_items)
         prescription=(first-timedelta(days=1)).isoformat()
         prescription_end=(last-timedelta(days=1)).isoformat()
-        other=expenses_by_index[n]
+        other=sum(x["pence"] for x in expense_items)/100
         rows.append(dict(number=n+1,start=start_iso,end=end_iso,delivery=start_iso,prescription=prescription,prescription_end=prescription_end,
             status=status,day=(today-first).days+1 if status=="Current" else None,
             allowance_units=exact_allowances.get((prescription,prescription_end)),
             used=used if status!="Upcoming" else None,usage_cost=cost if status!="Upcoming" else None,
             ordered=ordered if status!="Upcoming" else None,purchase_cost=spend if status!="Upcoming" else None,
-            expenses=other if status!="Upcoming" else None,total_spend=spend+other if status!="Upcoming" else None))
+            expenses=other if status!="Upcoming" else None,total_spend=spend+other if status!="Upcoming" else None,
+            purchase_items=purchase_items,expense_items=expense_items))
     return rows
 
 @app.post("/cycle")
@@ -1019,6 +1024,12 @@ def exports(data, history=(), schedule=None, purchase_history=()):
         ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
     result["prescription_schedule.csv"]=csv_bytes(["Cycle number","Start","End (inclusive)","Expected delivery","Status","Prescribed allowance grams (if recorded for exact dates)","Dated purchases grams","Recorded usage grams","Purchase value GBP","Recorded usage value GBP","Prescription date","Other expenses GBP","Total spend GBP","Known period-end stock grams","Known period-end value GBP","Containers with known balance","Containers without known balance"],
         ((x["number"],x["start"],x["end"],x["delivery"],x["status"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["prescription"],cash(x["expenses"]),cash(x["total_spend"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for x in s["schedule_reports"]))
+    c=s["cycle"] if schedule else None
+    current_lines=[]
+    if c:
+        current_lines += [(c["start"],c["end"],p["date"],"Medication purchase",p["id"],p["name"],"Flower",p["grams"],cash(p["price"])) for p in c["purchase_items"]]
+        current_lines += [(c["start"],c["end"],x["date"],"Additional expense",x["id"],x["description"],x["category"],None,cash(x["pence"]/100)) for x in c["expense_items"]]
+    result["current_cycle_spending.csv"]=csv_bytes(["Cycle start","Cycle end","Recorded date","Type","Record ID","Product or description","Category","Purchased grams","Amount GBP"],sorted(current_lines,key=lambda row:(row[2],row[3],row[4])))
     result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
     result["monthly_reports.csv"]=csv_bytes(["Month","Dated flower purchases grams","Dated flower purchase expenditure GBP","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)","Other expenses GBP","Total purchase plus expense GBP","Known period-end grams (current month to date)","Known period-end value GBP","Containers with known balance","Containers without known balance"],
         ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for k,x in s["monthly"].items()))
@@ -1211,7 +1222,7 @@ def home():
     return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=tiles,product_links=product_jump_links(tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None,clock=clock,countdown=countdown)
 
 if __name__=="__main__":

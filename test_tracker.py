@@ -840,4 +840,56 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.client.get("/csv/workbook_reference.csv",headers=self.headers).status_code,200)
         self.assertEqual(self.client.get("/csv/order_counts.csv",headers=self.headers).status_code,200)
 
+    def test_cycle_finance_breakdown_and_overview_summary_tiles(self):
+        from decimal import Decimal
+        today=self.module.local_today()
+        delivery=today-timedelta(days=5)
+        anchor=(delivery-timedelta(days=1)).isoformat()
+        self.module.save_schedule_start(anchor)
+        def add(name,price,date):
+            self.assertEqual(self.post("/add",name=name,price=price,purchased=date.isoformat()).status_code,302)
+            return self.read("SELECT id FROM products WHERE name=?",(name,))[0]["id"]
+        first=add("Delivery day flower","65.50",delivery)
+        second=add("Today's flower","84.25",today)
+        add("Earlier purchase","90",delivery-timedelta(days=1))
+        add("Future purchase","100",today+timedelta(days=1))
+        opening=add("Imported opening stock","70",delivery)
+        mistaken=add("Cancelled entry","88",today)
+        with self.module.db(True) as c:
+            c.execute("UPDATE products SET import_opening=1 WHERE id=?",(opening,))
+        self.assertEqual(self.post(f"/cancel-container/{mistaken}",confirm="yes").status_code,302)
+        # Empty/archived genuine purchases must still count in expenditure.
+        self.assertEqual(self.post(f"/correct/{first}",grams="0").status_code,302)
+        self.assertEqual(self.post(f"/archive/{first}").status_code,302)
+        for day,detail,amount in ((delivery,"Consultation fee","49.99"),(today,"Vaporizer accessory","20.01"),(delivery-timedelta(days=1),"Old expense","33"),(today+timedelta(days=1),"Future expense","55")):
+            self.assertEqual(self.post("/expense",date=day.isoformat(),category="Other",description=detail,amount=amount).status_code,302)
+        with self.module.db() as c:
+            summary=self.module.summarize(self.module.dataset(c),schedule=anchor)
+        cycle=summary["cycle"]
+        self.assertEqual([p["id"] for p in cycle["purchase_items"]],[first,second])
+        self.assertEqual([x["description"] for x in cycle["expense_items"]],["Consultation fee","Vaporizer accessory"])
+        self.assertAlmostEqual(cycle["purchase_cost"],149.75)
+        self.assertAlmostEqual(cycle["expenses"],70)
+        self.assertAlmostEqual(cycle["total_spend"],219.75)
+        html=self.client.get("/?tab=finance",headers=self.headers).text
+        self.assertIn('href="#cycle-medication-purchases"',html)
+        self.assertIn('href="#cycle-total-spend"',html)
+        import re
+        breakdown=re.search(r'id="live-cycle-spending-breakdown".*?</section>',html,re.S).group(0)
+        for label in ("Delivery day flower","Today's flower","Consultation fee","Vaporizer accessory","£149.75","£219.75"):
+            self.assertIn(label.replace("'","&#39;"),breakdown)
+        for label in ("Earlier purchase","Future purchase","Imported opening stock","Cancelled entry","Old expense","Future expense"):
+            self.assertNotIn('<td>'+label,breakdown)
+        csvdata=self.client.get("/csv/current_cycle_spending.csv",headers=self.headers)
+        self.assertEqual(csvdata.status_code,200)
+        rows=list(csv.DictReader(io.StringIO(csvdata.data.decode("utf-8-sig"))))
+        self.assertEqual(len(rows),4)
+        self.assertEqual(sum(Decimal(r["Amount GBP"]) for r in rows),Decimal("219.75"))
+        self.assertEqual(sum(Decimal(r["Amount GBP"]) for r in rows if r["Type"]=="Medication purchase"),Decimal("149.75"))
+        self.assertTrue((self.root/"csv"/"current_cycle_spending.csv").exists())
+        overview=self.client.get("/",headers=self.headers).text
+        hero=overview.split('id="live-overview-hero"',1)[1].split('<section class="panel" id="stocked-containers"',1)[0]
+        for label in ("Remaining stock value","Cycle purchases","Cycle total spend","Cycle usage value","Recorded today","Used this cycle","£149.75","£219.75","?tab=finance#cycle-medication-purchases","?tab=finance#cycle-total-spend"):
+            self.assertIn(label,hero)
+
 if __name__=="__main__": unittest.main()
