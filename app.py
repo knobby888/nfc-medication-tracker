@@ -72,7 +72,7 @@ def migrate():
                 "products": {"archived":"INTEGER DEFAULT 0", "original_tag":"TEXT", "manufacturer":"TEXT DEFAULT ''",
                              "thc":"TEXT DEFAULT ''", "cbd":"TEXT DEFAULT ''", "batch":"TEXT DEFAULT ''",
                              "rating":"INTEGER DEFAULT 0", "notes":"TEXT DEFAULT ''", "purchased":"TEXT", "cycle_id":"INTEGER",
-                             "start_units":"INTEGER DEFAULT 20", "import_opening":"INTEGER DEFAULT 0", "workbook_ref":"TEXT", "restocked_from":"INTEGER"},
+                             "start_units":"INTEGER DEFAULT 20", "import_opening":"INTEGER DEFAULT 0", "workbook_ref":"TEXT", "restocked_from":"INTEGER", "cancelled":"INTEGER NOT NULL DEFAULT 0"},
                 "events": {"kind":"TEXT DEFAULT 'legacy'", "cost":"REAL", "before_units":"INTEGER", "after_units":"INTEGER",
                            "product_name":"TEXT", "tag_snapshot":"TEXT", "price_snapshot":"REAL", "manufacturer_snapshot":"TEXT",
                            "thc_snapshot":"TEXT", "cbd_snapshot":"TEXT", "batch_snapshot":"TEXT", "reverses":"INTEGER",
@@ -93,7 +93,9 @@ def migrate():
                 id INTEGER PRIMARY KEY, total_pence INTEGER NOT NULL, source TEXT NOT NULL,
                 imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, mode TEXT NOT NULL,
                 cutoff_product_id INTEGER NOT NULL)""")
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS products_restock_source ON products(restocked_from) WHERE restocked_from IS NOT NULL")
+            # A cancelled replacement must not prevent a later genuine restock.
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS products_live_restock_source ON products(restocked_from) WHERE restocked_from IS NOT NULL AND cancelled=0")
+            c.execute("DROP INDEX IF EXISTS products_restock_source")
             c.execute("CREATE INDEX IF NOT EXISTS events_product_time ON events(product,time)")
             for p in c.execute("SELECT id,tag,archived FROM products WHERE original_tag IS NULL AND tag IS NOT NULL").fetchall():
                 tag = p["tag"]
@@ -167,7 +169,7 @@ def optional_pct(name):
     return str(number(name, 100))
 
 def get_product(c, ident, active=True):
-    p = c.execute("SELECT * FROM products WHERE id=?" + (" AND archived=0" if active else ""), (ident,)).fetchone()
+    p = c.execute("SELECT * FROM products WHERE id=? AND cancelled=0" + (" AND archived=0" if active else ""), (ident,)).fetchone()
     if not p: abort(404, "Container not found")
     return dict(p)
 
@@ -218,7 +220,7 @@ def assign_tag(ident):
             if p["archived"]:
                 # Restore an old empty container on explicit assignment only.
                 # A previous purchase that has a replacement remains history.
-                if p["remaining"]!=0 or c.execute("SELECT 1 FROM products WHERE restocked_from=?",(ident,)).fetchone():
+                if p["remaining"]!=0 or c.execute("SELECT 1 FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone():
                     abort(409,"This purchase is historical; assign the tag to its current container")
             elif p["tag"]:
                 abort(409,"This container already has a tag")
@@ -310,7 +312,7 @@ def import_workbook():
     except Exception:
         app.logger.exception("Workbook could not be read")
         abort(400,"Workbook could not be read. Check the info sheet and cached numeric values.")
-    with db() as c: existing={r["name"].strip().casefold() for r in c.execute("SELECT name FROM products")}
+    with db() as c: existing={r["name"].strip().casefold() for r in c.execute("SELECT name FROM products WHERE cancelled=0")}
     return render_template("import_preview.html",rows=rows,excluded=excluded,csrf=CSRF,
         token=importer().dumps(rows),existing=existing,total=sum(r["remaining"] for r in rows)/2)
 
@@ -322,7 +324,7 @@ def confirm_import():
     added=attached=skipped=0
     with db(True) as c:
         existing=defaultdict(list)
-        for p in c.execute("SELECT * FROM products ORDER BY archived,id DESC"):
+        for p in c.execute("SELECT * FROM products WHERE cancelled=0 ORDER BY archived,id DESC"):
             existing[p["name"].strip().casefold()].append(dict(p))
         for i,row in enumerate(rows):
             if str(i) not in chosen: continue
@@ -490,7 +492,7 @@ def historical_purchases_preview():
         abort(400,"Could not read the Info sheet. Enter the Meds to Date amount manually.")
     with db() as c:
         history=historical_purchase_imports(c)
-        app_total=sum(r["price"] for r in c.execute("SELECT price FROM products WHERE import_opening=0"))
+        app_total=sum(r["price"] for r in c.execute("SELECT price FROM products WHERE import_opening=0 AND cancelled=0"))
     entry["previous_id"]=history[0]["id"] if history else None
     return render_template("purchase_preview.html",entry=entry,app_total=app_total,previous=bool(history),csrf=CSRF,
                            token=purchase_serializer().dumps(entry))
@@ -520,7 +522,7 @@ def edit(ident):
 def deduct(field, value, kind):
     assert field in ("id","tag")
     with db(True) as c:
-        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND {field}=?", (value,)).fetchone()
+        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?", (value,)).fetchone()
         if row is None: return {"message":"Unknown tag"},404
         p=dict(row)
         if p["remaining"]<=0: return {"message":"Container empty"},409
@@ -546,6 +548,30 @@ def use(ident):
     if request.form.get("return_to") == "overview":
         return redirect(url_for("home",tab="overview",_anchor="stocked-containers"))
     return redirect(url_for("home",tab="inventory"))
+
+@app.route("/cancel-container/<int:ident>",methods=["GET","POST"])
+def cancel_container(ident):
+    return_to="overview" if (request.values.get("return_to")=="overview") else "inventory"
+    destination=url_for("home",tab=return_to,_anchor="stocked-containers" if return_to=="overview" else None)
+    if request.method=="POST" and request.form.get("confirm")!="yes":
+        abort(400,"Confirm cancellation of the mistaken container first")
+    with db(request.method=="POST") as c:
+        row=c.execute("SELECT * FROM products WHERE id=?",(ident,)).fetchone()
+        if not row: abort(404,"Container not found")
+        p=dict(row)
+        if p["cancelled"]:
+            flash("This container was already cancelled; no totals were changed again.")
+            return redirect(destination)
+        if c.execute("SELECT 1 FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone():
+            abort(409,"This purchase has a current replacement. Cancel the mistaken replacement first if appropriate.")
+        if request.method=="GET":
+            return render_template("cancel_container.html",p=p,csrf=CSRF,return_to=return_to,destination=destination)
+        reason=clean("reason",250)
+        record(c,p,"container_cancelled",-p["remaining"],p["remaining"],0,detail="Mistaken container cancelled; all its app purchase and usage amounts excluded"+("; "+reason if reason else ""))
+        # Release the tag, retain original purchase information and snapshots.
+        c.execute("UPDATE products SET cancelled=1,archived=1,remaining=0,tag=NULL WHERE id=?",(ident,))
+    flash(f"{p['name']} cancelled. Stock, recorded usage, spending and order totals recalculated.")
+    return redirect(destination)
 
 @app.post("/correct/<int:ident>")
 def correct(ident):
@@ -598,7 +624,7 @@ def restock(ident):
     try:
         with db(True) as c:
             old=get_product(c,ident,False)
-            successor=c.execute("SELECT id FROM products WHERE restocked_from=?",(ident,)).fetchone()
+            successor=c.execute("SELECT id FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone()
             if successor:
                 new_id=successor["id"]
                 flash("This container was already restocked; no duplicate purchase was made.")
@@ -719,8 +745,8 @@ def product_key(name):
 def annotate_order_counts(products):
     groups=defaultdict(list)
     for p in products: groups[product_key(p["name"])].append(p)
-    children={p["restocked_from"]:p["id"] for p in products if p.get("restocked_from") is not None}
-    used_tags={p["tag"]:p["id"] for p in products if not p["archived"] and p["tag"]}
+    children={p["restocked_from"]:p["id"] for p in products if p.get("restocked_from") is not None and not p.get("cancelled",0)}
+    used_tags={p["tag"]:p["id"] for p in products if not p["archived"] and not p.get("cancelled",0) and p["tag"]}
     for group in groups.values():
         references=[]
         for p in group:
@@ -731,7 +757,7 @@ def annotate_order_counts(products):
         # The original workbook reference covers the matching container itself,
         # including a registered container that predated its workbook attachment.
         cutoff,opening=min(references) if references else (0,0)
-        new=sum(not p["import_opening"] and p["id"]>cutoff for p in group)
+        new=sum(not p.get("cancelled",0) and not p["import_opening"] and p["id"]>cutoff for p in group)
         for p in group:
             p.update(times_ordered=opening+new,opening_orders=opening,orders_since_reference=new,
                 restocked_to=children.get(p["id"]))
@@ -756,7 +782,8 @@ def dataset(c):
         p=by_id.get(e["product"],{})
         e["display_name"]=e["product_name"] or p.get("name","Unknown")
         e["day"]=event_day(e["time"]).isoformat()
-        e["is_usage"]=e["delta"]==-1 and not e["undone"] and e["kind"] in ("scan","manual","legacy")
+        e["cancelled"]=bool(p.get("cancelled",0))
+        e["is_usage"]=not e["cancelled"] and e["delta"]==-1 and not e["undone"] and e["kind"] in ("scan","manual","legacy")
         e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)/p.get("start_units",20))) if e["is_usage"] else 0
         e["estimated_cost"]=e["is_usage"] and e["cost"] is None
         e["archived"]=p.get("archived",0)
@@ -768,10 +795,11 @@ def dataset(c):
         p["measured_time"]=measured["time"] if measured else None
         p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else ("Imported estimate" if p["import_opening"] and not last else "Estimated")
     annotate_order_counts(products)
-    return products,events,cycles,expenses
+    return [p for p in products if not p["cancelled"]],events,cycles,expenses
 
 def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     products,events,cycles,expenses=data
+    events=[e for e in events if not e.get("cancelled",False)]
     today=local_today(); iso=today.isoformat()
     active=[p for p in products if not p["archived"]]
     purchases=[p for p in products if not p["import_opening"]]
@@ -918,11 +946,11 @@ def transaction_csv(events):
     return csv_bytes(["Transaction ID","Timestamp UTC","Local date (UK)","Container ID","Product at event","Current product label (reference)",
         "Event type","Original NFC tag at event","Manufacturer at event","THC % at event","CBD % at event","Batch at event",
         "Starting grams at event","Previous grams","Change grams (signed)","Remaining grams","Container price GBP at event",
-        "Price per gram GBP at event","Recorded usage cost GBP (signed)","Estimated historical usage cost GBP","Reversed","Reverses transaction ID","Purchase cycle ID at event","Notes"],
+        "Price per gram GBP at event","Recorded usage cost GBP (signed)","Estimated historical usage cost GBP","Reversed","Reverses transaction ID","Purchase cycle ID at event","Notes","Cancelled container","Original change grams (audit only)","Original usage cost GBP (audit only)"],
         ((e["id"],e["time"],e["day"],e["product"],e["product_name"],e["display_name"],e["kind"],e["tag_snapshot"],e["manufacturer_snapshot"],
-          e["thc_snapshot"],e["cbd_snapshot"],e["batch_snapshot"],grams(e["start_snapshot"]),grams(e["before_units"]),grams(e["delta"]),
+          e["thc_snapshot"],e["cbd_snapshot"],e["batch_snapshot"],grams(e["start_snapshot"]),grams(e["before_units"]),0 if e["cancelled"] else grams(e["delta"]),
           grams(e["after_units"]),cash(e["price_snapshot"]),cash(e["price_snapshot"]*2/e["start_snapshot"]) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
-          cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"]) for e in reversed(events)))
+          cash(0) if e["cancelled"] else cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"],"Yes" if e["cancelled"] else "No",grams(e["delta"]),cash(e["cost"])) for e in reversed(events)))
 
 def exports(data, history=(), schedule=None, purchase_history=()):
     products,events,cycles,expenses=data

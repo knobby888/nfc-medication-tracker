@@ -652,4 +652,87 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn('action="/assign/1"',html)
         self.assertIn(f'id="container-{ident}" data-container-state="empty"',html)
 
+    def test_cancel_mistaken_container_restores_all_totals_and_csvs(self):
+        from decimal import Decimal
+        today=self.module.local_today()
+        anchor=(today-timedelta(days=1)).isoformat()
+        self.module.save_schedule_start(anchor)
+        self.module.save_purchase_baseline(100000,"Synthetic baseline","after")
+        with self.module.db(True) as c:
+            c.execute("INSERT INTO historical_usage_imports(total_grams,source,mode,cutoff_event_id) VALUES('50','Synthetic baseline','after',(SELECT MAX(id) FROM events))")
+        def data_stats():
+            with self.module.db() as c:
+                data=self.module.dataset(c)
+                stats=self.module.summarize(data,self.module.historical_imports(c)[0],anchor,self.module.historical_purchase_imports(c)[0])
+            return data,stats
+        def csvrows(name):
+            return list(csv.DictReader(io.StringIO(self.client.get("/csv/"+name,headers=self.headers).data.decode("utf-8-sig"))))
+        _,before=data_stats()
+        self.assertEqual(self.post("/add",name="Legacy flower",tag="mistaken",price="95").status_code,302)
+        ident=self.read("SELECT id FROM products WHERE tag='mistaken'")[0]["id"]
+        self.assertIn(f'/cancel-container/{ident}?return_to=overview',self.client.get("/",headers=self.headers).text)
+        self.assertEqual(self.scan("mistaken").status_code,200)
+        self.assertEqual(self.post(f"/correct/{ident}",grams="0").status_code,302)
+        _,wrong=data_stats()
+        self.assertEqual(wrong["lifetime_purchase_total"],before["lifetime_purchase_total"]+Decimal("95"))
+        self.assertEqual(wrong["lifetime_usage"],before["lifetime_usage"]+Decimal("0.5"))
+        self.assertEqual(wrong["reconciliation"],before["reconciliation"]+95)
+        self.assertEqual(wrong["total_orders"],before["total_orders"]+1)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn(f'/cancel-container/{ident}?return_to=inventory',html)
+        preview=self.client.get(f"/cancel-container/{ident}?return_to=inventory",headers=self.headers)
+        self.assertEqual(preview.status_code,200);self.assertIn("Confirm undo added container",preview.text)
+        self.assertEqual(self.read("SELECT cancelled FROM products WHERE id=?",(ident,))[0]["cancelled"],0)
+        self.assertEqual(self.post(f"/cancel-container/{ident}").status_code,400)
+        self.assertEqual(self.client.post(f"/cancel-container/{ident}",data={"confirm":"yes"},headers=self.headers).status_code,403)
+        self.assertEqual(self.post(f"/cancel-container/{ident}",confirm="yes",reason="Added in error").status_code,302)
+        data,after=data_stats()
+        for field in ("remaining","value","lifetime_purchase_total","new_purchase_total","lifetime_usage","lifetime_app_usage","all_use","all_cost","cycle_use","cycle_cost","daily_cost","average","total_orders","purchase_count","container_count","ledger_value","reconciliation","all_remaining_value","flower","monthly","annual","daily","catalog","schedule_reports","finance_bars"):
+            self.assertEqual(after[field],before[field],field)
+        self.assertNotIn(ident,[p["id"] for p in data[0]])
+        self.assertNotIn(f'id="container-{ident}"',self.client.get("/?tab=inventory",headers=self.headers).text)
+        cancelled=self.read("SELECT * FROM products WHERE id=?",(ident,))[0]
+        self.assertEqual((cancelled["cancelled"],cancelled["tag"],cancelled["price"],cancelled["remaining"]),(1,None,95,0))
+        self.assertEqual(self.scan("mistaken").status_code,404)
+        for path in ("correct","assign","restock","edit"):
+            self.assertEqual(self.post(f"/{path}/{ident}",name="Changed",grams="10",price="80",tag="newtag").status_code,404,path)
+        for name in ("purchases.csv","inventory.csv"):
+            self.assertNotIn(str(ident),[r["Container ID"] for r in csvrows(name)])
+        audit=[r for r in csvrows("transactions.csv") if r["Container ID"]==str(ident)]
+        self.assertTrue(audit)
+        self.assertTrue(all(r["Cancelled container"]=="Yes" and float(r["Change grams (signed)"])==0 and float(r["Recorded usage cost GBP (signed)"])==0 for r in audit))
+        original=next(r for r in audit if r["Event type"]=="scan")
+        self.assertEqual(original["Original usage cost GBP (audit only)"],"4.75")
+        self.assertEqual(float(original["Original change grams (audit only)"]),-.5)
+        self.assertEqual(len([r for r in audit if r["Event type"]=="container_cancelled"]),1)
+        self.assertEqual(self.post(f"/cancel-container/{ident}",confirm="yes").status_code,302)
+        self.assertEqual(len(self.read("SELECT id FROM events WHERE product=? AND kind='container_cancelled'",(ident,))),1)
+        self.assertEqual(self.post("/add",name="Real new purchase",tag="mistaken",price="60").status_code,302)
+        self.assertEqual(self.scan("mistaken").status_code,200)
+
+    def test_cancel_stocked_restock_allows_real_restock_and_preserves_source(self):
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/restock/1",price="95",tag="jar01").status_code,302)
+        old=self.read("SELECT * FROM products WHERE id=1")[0]
+        ident=self.read("SELECT id FROM products WHERE restocked_from=1")[0]["id"]
+        self.assertEqual(self.post("/cancel-container/1",confirm="yes").status_code,409)
+        self.assertEqual(self.post(f"/cancel-container/{ident}",confirm="yes",return_to="overview").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM products WHERE id=1")[0],old)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn('id="container-1" data-container-state="empty"',html)
+        self.assertIn('action="/restock/1"',html)
+        self.assertNotIn(f'id="container-{ident}"',html)
+        self.assertEqual(self.post("/restock/1",price="70",tag="jar01").status_code,302)
+        self.assertEqual(self.post("/restock/1",price="90",tag="jar01").status_code,302)
+        self.module.migrate()
+        rows=self.read("SELECT * FROM products WHERE restocked_from=1 ORDER BY id")
+        self.assertEqual([(r["price"],r["cancelled"]) for r in rows],[(95,1),(70,0)])
+        self.assertEqual(self.scan("jar01").status_code,200)
+        with self.module.db() as c:
+            data=self.module.dataset(c)
+        summary=self.module.summarize(data)
+        self.assertEqual(summary["total_orders"],2)
+        self.assertEqual(summary["flower"],150)
+        self.assertEqual(summary["remaining"],9.5)
+
 if __name__=="__main__": unittest.main()
