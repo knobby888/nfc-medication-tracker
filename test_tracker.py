@@ -226,4 +226,77 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
         self.assertEqual(self.post("/use/1",return_to="https://example.com").location,"/?tab=inventory")
 
+    def lifetime_stats(self):
+        with self.module.db() as c:
+            history=self.module.historical_imports(c)
+            return self.module.summarize(self.module.dataset(c),history[0] if history else None)
+
+    def preview_token(self,response):
+        import re, html
+        self.assertEqual(response.status_code,200,response.text)
+        return html.unescape(re.search(r'name="token" value="([^"]+)"',response.text).group(1))
+
+    def test_lifetime_workbook_cutover_and_undo(self):
+        from openpyxl import Workbook
+        from decimal import Decimal
+        w=Workbook(); current=w.active; current.title="Data Jan 30"
+        current.append(["Total",None,None,23.45])
+        current.append(["Feb 29 to date",None,None,123.45000001])
+        old=w.create_sheet("year 29-30")
+        old.append(["Feb 29 to date",None,None,100])
+        stream=io.BytesIO(); w.save(stream); stream.seek(0)
+        r=self.post("/historical-usage/preview",workbook=(stream,"synthetic.xlsx"))
+        self.assertIn("123.45g",r.text)
+        self.assertIn("Data Jan 30!D2",r.text)
+        token=self.preview_token(r)
+        # A scan between preview and confirmation is part of the existing history.
+        self.assertEqual(self.scan().status_code,200)
+        previous=self.read("SELECT * FROM events")
+        stock=self.read("SELECT remaining FROM products")
+        self.assertEqual(self.post("/historical-usage/confirm",token=token,mode="after").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM events"),previous)
+        self.assertEqual(self.read("SELECT remaining FROM products"),stock)
+        s=self.lifetime_stats()
+        self.assertEqual(s["lifetime_usage"],Decimal("123.45"))
+        self.assertEqual(s["all_use"],1)
+        # Undo the pre-cutoff scan: app ledger changes, imported historical total does not.
+        prior=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{prior}").status_code,302)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.45"))
+        self.assertEqual(self.scan().status_code,200)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.95"))
+        # Identical upload and repeated confirmation do not move the cutoff.
+        new_token=self.preview_token(self.post("/historical-usage/preview",total="123.45"))
+        self.assertEqual(self.post("/historical-usage/confirm",token=new_token,mode="after").status_code,302)
+        self.assertEqual(self.post("/historical-usage/confirm",token=token,mode="after").status_code,302)
+        self.assertEqual(len(self.read("SELECT * FROM historical_usage_imports")),1)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.95"))
+        csvdata=self.client.get("/csv/lifetime_usage.csv",headers=self.headers)
+        row=next(csv.DictReader(io.StringIO(csvdata.data.decode("utf-8-sig"))))
+        self.assertEqual(row["Lifetime usage grams"],"123.95")
+        self.assertIn("123.95g",self.client.get("/",headers=self.headers).text)
+        self.assertTrue((self.root/"csv"/"lifetime_usage.csv").exists())
+        event=self.read("SELECT id FROM events WHERE kind='scan' ORDER BY id DESC")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{event}").status_code,302)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.45"))
+        self.module.migrate()
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.45"))
+
+    def test_lifetime_replacement_and_validation(self):
+        from decimal import Decimal
+        self.assertEqual(self.post("/historical-usage/preview",total="-1").status_code,400)
+        self.assertEqual(self.post("/historical-usage/preview",total="NaN").status_code,400)
+        self.assertEqual(self.post("/historical-usage/confirm",token="forged",mode="after").status_code,400)
+        first=self.preview_token(self.post("/historical-usage/preview",total="20.25"))
+        stale=self.preview_token(self.post("/historical-usage/preview",total="30.25"))
+        self.assertEqual(self.post("/historical-usage/confirm",token=first,mode="all").status_code,302)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("20.75"))
+        self.assertEqual(self.post("/historical-usage/confirm",token=stale,mode="after").status_code,409)
+        second=self.preview_token(self.post("/historical-usage/preview",total="30.25"))
+        self.assertEqual(self.post("/historical-usage/confirm",token=second,mode="after").status_code,302)
+        self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("30.25"))
+        rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/lifetime_usage.csv",headers=self.headers).data.decode("utf-8-sig"))))
+        self.assertEqual([r["Status"] for r in rows],["Active","Superseded"])
+        self.assertEqual(rows[1]["Lifetime usage grams"],"")
+
 if __name__=="__main__": unittest.main()

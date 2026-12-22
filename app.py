@@ -85,6 +85,10 @@ def migrate():
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             c.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY,start TEXT NOT NULL,end TEXT NOT NULL,delivery TEXT NOT NULL,allowance_units INTEGER,notes TEXT DEFAULT '')")
             c.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,date TEXT NOT NULL,category TEXT NOT NULL,description TEXT NOT NULL,pence INTEGER NOT NULL)")
+            c.execute("""CREATE TABLE IF NOT EXISTS historical_usage_imports(
+                id INTEGER PRIMARY KEY, total_grams TEXT NOT NULL, source TEXT NOT NULL,
+                imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, mode TEXT NOT NULL,
+                cutoff_event_id INTEGER NOT NULL)""")
             c.execute("CREATE INDEX IF NOT EXISTS events_product_time ON events(product,time)")
             for p in c.execute("SELECT id,tag,archived FROM products WHERE original_tag IS NULL AND tag IS NOT NULL").fetchall():
                 tag = p["tag"]
@@ -331,6 +335,84 @@ def confirm_import():
     flash(f"Imported {added} unassigned containers; attached reference to {attached} existing; skipped {skipped} already listed.")
     return redirect(url_for("home",tab="inventory"))
 
+def historical_imports(c):
+    return [dict(r) for r in c.execute("SELECT * FROM historical_usage_imports ORDER BY id DESC")]
+
+def historical_amount(value):
+    return str(import_number(value,"lifetime usage").quantize(Decimal(".01"),rounding=ROUND_HALF_UP))
+
+def parse_lifetime_workbook(payload):
+    # Read the existing cumulative usage cell, not the sum of cumulative rows.
+    from openpyxl import load_workbook
+    import warnings
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        infos=archive.infolist()
+        if len(infos)>1000 or sum(x.file_size for x in infos)>32*1024*1024:
+            raise ValueError("Workbook is too large")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore",UserWarning)
+        w=load_workbook(io.BytesIO(payload),read_only=True,data_only=True,keep_links=False)
+    try:
+        candidates=[]
+        for name in w.sheetnames:
+            if not re.match(r"^data\s+",name.strip(),re.I): continue
+            matches=[]
+            for i,row in enumerate(w[name].iter_rows(min_col=1,max_col=4,max_row=5000,values_only=True),1):
+                label=" ".join(str(row[0] or "").casefold().split())
+                # The running total begins with a month/year, or is labelled lifetime.
+                if re.fullmatch(r"(?:[a-z]{3,9}\s+\d{2,4}\s+to\s+date|lifetime(?:\s+(?:usage|total))?)",label) and not label.startswith("year "):
+                    matches.append((i,row[3]))
+            if matches:
+                i,value=matches[-1]
+                candidates.append(dict(total=historical_amount(value),source=f"{name}!D{i} (workbook cumulative usage)"))
+        if len(candidates)!=1:
+            raise ValueError("Could not identify one current Data sheet cumulative usage total. Use the manual lifetime amount instead.")
+        return candidates[0]
+    finally: w.close()
+
+def lifetime_serializer():
+    return URLSafeTimedSerializer(app.secret_key,salt="historical-usage-preview-v1")
+
+@app.post("/historical-usage/preview")
+def historical_usage_preview():
+    upload=request.files.get("workbook")
+    try:
+        if upload and upload.filename:
+            if not upload.filename.lower().endswith(".xlsx"): raise ValueError("Choose an Excel .xlsx workbook")
+            entry=parse_lifetime_workbook(upload.read())
+        else:
+            entry=dict(total=historical_amount(request.form.get("total")),source="Manually entered spreadsheet cumulative usage")
+    except (ValueError,zipfile.BadZipFile,KeyError) as e: abort(400,str(e))
+    except Exception:
+        app.logger.exception("Lifetime workbook could not be read")
+        abort(400,"Could not read the workbook. Save it in Excel first, or enter the lifetime amount manually.")
+    with db() as c:
+        history=historical_imports(c); stats=summarize(dataset(c),history[0] if history else None)
+    entry["previous_id"]=history[0]["id"] if history else None
+    return render_template("lifetime_preview.html",entry=entry,stats=stats,csrf=CSRF,
+        token=lifetime_serializer().dumps(entry))
+
+@app.post("/historical-usage/confirm")
+def historical_usage_confirm():
+    try: entry=lifetime_serializer().loads(request.form.get("token",""),max_age=1800)
+    except BadSignature: abort(400,"Import preview expired or invalid. Preview again.")
+    mode=request.form.get("mode")
+    if mode not in ("after","all"): abort(400,"Select how to count existing app usage.")
+    with db(True) as c:
+        history=historical_imports(c)
+        latest=history[0] if history else None
+        if latest and latest["total_grams"]==entry["total"] and latest["mode"]==mode:
+            # Repeated submission/identical upload must not reset the cutover.
+            flash("This historical total is already saved. Its original cutover is unchanged.")
+        else:
+            if (latest["id"] if latest else None)!=entry["previous_id"]:
+                abort(409,"The lifetime baseline changed after this preview. Preview again.")
+            cutoff=c.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0] if mode=="after" else 0
+            c.execute("INSERT INTO historical_usage_imports(total_grams,source,mode,cutoff_event_id) VALUES(?,?,?,?)",
+                      (entry["total"],entry["source"],mode,cutoff))
+            flash("Lifetime usage history saved. Current stock and transaction history are unchanged.")
+    return redirect(url_for("home",tab="overview")+"#lifetime")
+
 @app.post("/edit/<int:ident>")
 def edit(ident):
     with db(True) as c:
@@ -464,7 +546,7 @@ def dataset(c):
         p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else ("Imported estimate" if p["import_opening"] and not last else "Estimated")
     return products,events,cycles,expenses
 
-def summarize(data):
+def summarize(data, baseline=None):
     products,events,cycles,expenses=data
     today=local_today(); iso=today.isoformat()
     active=[p for p in products if not p["archived"]]
@@ -505,6 +587,10 @@ def summarize(data):
     month_use,month_cost=window(iso[:7]+"-01",iso)
     year_use,year_cost=window(iso[:4]+"-01-01",iso)
     all_use,all_cost=window("0000",iso)
+    historical_grams=Decimal(baseline["total_grams"]) if baseline else Decimal(0)
+    cutoff=baseline["cutoff_event_id"] if baseline else 0
+    lifetime_app_usage=Decimal(sum(e["is_usage"] and e["day"]<=iso and e["id"]>cutoff for e in events))/2
+    lifetime_usage=historical_grams+lifetime_app_usage
     cycle=next((x for x in cycles if x["start"]<=iso<=x["end"]),None)
     next_delivery=min([x["delivery"] for x in cycles if x["delivery"]>=iso],default=None)
     days_to=(date.fromisoformat(next_delivery)-today).days if next_delivery else None
@@ -550,7 +636,7 @@ def summarize(data):
     return dict(finance_bars=finance_bars,finance_peak=max([1]+[b["amount"] for b in finance_bars]),today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
         catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()),repeat_count=max(0,len(purchases)-len({p["name"].casefold() for p in purchases})), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in purchases),
         average=average,avg_days=avg_days,daily_cost=week_cost/avg_days,stock_days=remaining/average if average else None,
-        today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
+        today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,baseline=baseline,historical_grams=historical_grams,lifetime_app_usage=lifetime_app_usage,lifetime_usage=lifetime_usage,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
         active_count=len(active),container_count=len(products),purchase_count=len(purchases),unassigned_count=sum(not p["tag"] for p in active),import_count=sum(p["import_opening"] for p in products),ledger_value=sum(p["price"] for p in purchases)+sum(p["price"]*p["remaining"]/p["start_units"] for p in products if p["import_opening"]),flower=flower,extra=extra,months_active=months_active,
         monthly_average=(sum(x["purchase"] for k,x in monthly.items() if k<=iso[:7])/months_active if months_active else None),
         cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,
@@ -589,9 +675,9 @@ def transaction_csv(events):
           grams(e["after_units"]),cash(e["price_snapshot"]),cash(e["price_snapshot"]*2/e["start_snapshot"]) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
           cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"]) for e in reversed(events)))
 
-def exports(data):
+def exports(data, history=()):
     products,events,cycles,expenses=data
-    s=summarize(data)
+    s=summarize(data,history[0] if history else None)
     result={"transactions.csv":transaction_csv(events)}
     result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Remaining grams","Balance basis","Last measured grams","Last measurement UTC","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
@@ -609,6 +695,11 @@ def exports(data):
         ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"])) for k,x in s["annual"].items()))
     result["daily_reports.csv"]=csv_bytes(["Local date","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)"],
         ((d,a[0],cash(a[1])) for d,a in sorted(s["daily"].items())))
+    result["lifetime_usage.csv"]=csv_bytes(
+        ["Baseline ID","Status","Imported at UTC","Source","Historical grams","Overlap policy","Excluded-through event ID","App usage counted grams","Lifetime usage grams"],
+        ((h["id"],"Active" if i==0 else "Superseded",h["imported_at"],h["source"],h["total_grams"],h["mode"],h["cutoff_event_id"],
+          str(s["lifetime_app_usage"]) if i==0 else None,str(s["lifetime_usage"]) if i==0 else None) for i,h in enumerate(history))
+        if history else [(None,"App only",None,None,"0","all",0,str(s["lifetime_app_usage"]),str(s["lifetime_usage"]))])
     return result
 
 def atomic_write(path,payload):
@@ -630,7 +721,7 @@ def maintain():
         if not (backups/f"{day}.db").exists():
             atomic_backup(backups/f"{day}.db")
         # Derive both current CSVs and daily CSV snapshots from a single DB read transaction.
-        with db() as c: result=exports(dataset(c))
+        with db() as c: result=exports(dataset(c),historical_imports(c))
         daily_folder=backups/day; daily_folder.mkdir(exist_ok=True,mode=0o700)
         for filename,payload in result.items():
             atomic_write(folder/filename,payload)
@@ -650,10 +741,10 @@ def old_export():
 
 @app.get("/csv/<filename>")
 def download(filename):
-    with db() as c: data=dataset(c)
+    with db() as c: data=dataset(c); history=historical_imports(c)
     if filename=="transactions.csv": payload=transaction_csv(filter_events(data[1]))
     else:
-        payload=exports(data).get(filename)
+        payload=exports(data,history).get(filename)
         if payload is None: abort(404)
     return Response(payload,mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="{filename}"'})
 
@@ -685,8 +776,9 @@ def home():
     if tab not in ("overview","inventory","cycles","finance","catalogue","history","settings"): tab="overview"
     with db() as c:
         data=dataset(c)
+        history=historical_imports(c)
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
-    products,events,cycles,expenses=data; s=summarize(data)
+    products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None)
     period=request.args.get("period",30,type=int); period=period if period in (7,30,90,365) else 30
     today=local_today()
     # Group the longer view by week; underlying CSV retains every daily total.
@@ -714,7 +806,7 @@ def home():
     return render_template("dashboard.html",tab=tab,s=s,products=products,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None)
 
 if __name__=="__main__":

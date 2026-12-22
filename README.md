@@ -37,7 +37,7 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 ## CSV and backups
 
-The database is authoritative. A local maintenance container refreshes the eight CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Daily database snapshots and daily CSV sets are kept under `data/backups/` for up to 30 days. The main transaction ledger is not pruned.
+The database is authoritative. A local maintenance container refreshes the CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Daily database snapshots and daily CSV sets are kept under `data/backups/` for up to 30 days. The main transaction ledger is not pruned.
 
 - transactions.csv
 - inventory.csv
@@ -47,6 +47,8 @@ The database is authoritative. A local maintenance container refreshes the eight
 - monthly_reports.csv
 - annual_reports.csv
 - daily_reports.csv
+- workbook_reference.csv
+- lifetime_usage.csv
 
 The database migration adds fields without removing prior rows, records a migration-time opening balance, and retains an additional `data/pre-analytics.db` snapshot. Historical purchase dates, previous balances, tag identities and metadata not captured by the old software are not invented; enter missing purchase dates through Containers. Legacy deductions may include manual corrections. Older costs without snapshots are estimated at current recorded price. Monthly closing inventory is partial when past balance snapshots are unknown. Report dates use Europe/London; exact event times are UTC.
 
@@ -70,3 +72,9 @@ On the Containers page, choose **Import your Excel stock list**, upload your .xl
 Imports are idempotent by product name (case-insensitive). Existing containers retain their balance, price and assigned tag. Imported opening balances do not create fictional purchase or usage records; original sheet figures are kept as workbook references and exported in `data/csv/workbook_reference.csv`. Empty historical entries remain at zero. Use "New 10g container" to register an actual newly received purchase without changing an historical record.
 
 Enter a tag name in the **Assign NFC tags** table. It must match your iPhone Shortcut's JSON tag value. The app rejects duplicate active tag names and does not deduct stock when you assign one. The existing scan API is unchanged. You can also manually register a container without a tag and assign it later. The workbook is parsed on the Pi, not sent to third-party services; only selected data is saved in the local database. Never commit the workbook or exports to GitHub.
+
+## Import historical lifetime usage
+
+From **Overview → Lifetime ledger → Import historical usage**, upload the original Excel workbook locally (or enter its cumulative lifetime grams). The importer reads the latest month/year-to-date or lifetime summary in column D of the single matching current `Data ...` sheet; it does not add cumulative rows together. Review the amount and choose the counting policy. The default adds only app deductions recorded after confirmation, for a spreadsheet that already includes existing scans. Select all app usage only if none of those existing scans are included in the spreadsheet.
+
+The baseline is stored to two decimal places, separately from the unchanged half-gram transaction ledger. New valid deductions advance it by 0.5g; reversing a counted deduction removes 0.5g. Reversing an already-excluded pre-import deduction does not change the imported baseline. An identical import with the same policy preserves the existing cutoff. A replacement supersedes the previous baseline and establishes a new cutoff according to the selected policy. Current stock, dated reports, financial totals and the NFC API are unchanged. The active lifetime figure and the audit history of replaced baselines are exported locally in `data/csv/lifetime_usage.csv` and included in database backups. No spreadsheet contents are placed in source code.
