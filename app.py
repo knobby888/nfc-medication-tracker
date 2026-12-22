@@ -491,6 +491,62 @@ def archive(ident):
     flash("Archived. Register a new container using the same tag to reuse your iPhone automation.")
     return redirect(url_for("home",tab="inventory"))
 
+def schedule_start(c):
+    row=c.execute("SELECT value FROM settings WHERE key='prescription_schedule_start'").fetchone()
+    return row["value"] if row else None
+
+def save_schedule_start(value):
+    try:
+        anchor=date.fromisoformat(value)
+        if not 1900<=anchor.year<=2100 or anchor>local_today():
+            raise ValueError
+    except (ValueError,TypeError):
+        raise ValueError("Enter the start date of an already-started prescription cycle.")
+    with db(True) as c:
+        c.execute("INSERT INTO settings(key,value) VALUES('prescription_schedule_start',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(anchor.isoformat(),))
+    return anchor.isoformat()
+
+@app.post("/cycle/schedule")
+def set_cycle_schedule():
+    try: save_schedule_start(request.form.get("start",""))
+    except ValueError as e: abort(400,str(e))
+    flash("Automatic 28-day prescription schedule saved.")
+    return redirect(url_for("home",tab="cycles"))
+
+def scheduled_cycles(anchor,today,daily,purchases,manual_cycles):
+    """Virtual 28-day windows. No invented prescriptions, purchases or scans."""
+    if not anchor: return []
+    start=date.fromisoformat(anchor)
+    current_index=max(0,(today-start).days//28)
+    usage_by_index=defaultdict(lambda:[0,0.0])
+    for day,amounts in daily.items():
+        d=date.fromisoformat(day)
+        if start<=d<=today:
+            n=(d-start).days//28
+            usage_by_index[n][0]+=amounts[0]
+            usage_by_index[n][1]+=amounts[1]
+    purchase_by_index=defaultdict(lambda:[0,0.0])
+    for p in purchases:
+        if p["purchased"]:
+            d=date.fromisoformat(p["purchased"])
+            if start<=d<=today:
+                n=(d-start).days//28
+                purchase_by_index[n][0]+=p["start_units"]/2
+                purchase_by_index[n][1]+=p["price"]
+    exact_allowances={(c["start"],c["end"]):c["allowance_units"] for c in manual_cycles}
+    rows=[]
+    for n in range(current_index+5):
+        first=start+timedelta(days=n*28); last=first+timedelta(days=27)
+        status="Previous" if last<today else "Current" if first<=today else "Upcoming"
+        start_iso=first.isoformat(); end_iso=last.isoformat()
+        used,cost=usage_by_index[n]; ordered,spend=purchase_by_index[n]
+        rows.append(dict(number=n+1,start=start_iso,end=end_iso,delivery=(first+timedelta(days=1)).isoformat(),
+            status=status,day=(today-first).days+1 if status=="Current" else None,
+            allowance_units=exact_allowances.get((start_iso,end_iso)),
+            used=used if status!="Upcoming" else None,usage_cost=cost if status!="Upcoming" else None,
+            ordered=ordered if status!="Upcoming" else None,purchase_cost=spend if status!="Upcoming" else None))
+    return rows
+
 @app.post("/cycle")
 def add_cycle():
     start=form_date("start"); end=form_date("end"); delivery=form_date("delivery")
@@ -546,7 +602,7 @@ def dataset(c):
         p["balance_basis"]="Measured" if measured and last and measured["id"]==last["id"] else ("Imported estimate" if p["import_opening"] and not last else "Estimated")
     return products,events,cycles,expenses
 
-def summarize(data, baseline=None):
+def summarize(data, baseline=None, schedule=None):
     products,events,cycles,expenses=data
     today=local_today(); iso=today.isoformat()
     active=[p for p in products if not p["archived"]]
@@ -600,6 +656,14 @@ def summarize(data, baseline=None):
         u,cost=window(x["start"],x["end"])
         attached=[p for p in purchases if p["cycle_id"]==x["id"]]
         cycle_reports.append(dict(**x,used=u,usage_cost=cost,ordered=sum(p["start_units"]/2 for p in attached),purchase_cost=sum(p["price"] for p in attached)))
+    schedule_reports=scheduled_cycles(schedule,today,daily,purchases,cycles)
+    next_cycle_start=None
+    if schedule:
+        cycle=next((x for x in schedule_reports if x["status"]=="Current"),None)
+        next_delivery=min((x["delivery"] for x in schedule_reports if x["delivery"]>=iso),default=None)
+        days_to=(date.fromisoformat(next_delivery)-today).days if next_delivery else None
+        next_cycle_start=next((x["start"] for x in schedule_reports if x["status"]=="Upcoming"),None)
+        cycle_use,cycle_cost=(cycle["used"],cycle["usage_cost"]) if cycle else (0,0)
     flower=sum(p["price"] for p in purchases); extra=sum(x["pence"] for x in expenses)/100
     dates=[p["purchased"] for p in purchases if p["purchased"] and p["purchased"]<=iso]
     months_active=None
@@ -639,7 +703,7 @@ def summarize(data, baseline=None):
         today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,baseline=baseline,historical_grams=historical_grams,lifetime_app_usage=lifetime_app_usage,lifetime_usage=lifetime_usage,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,
         active_count=len(active),container_count=len(products),purchase_count=len(purchases),unassigned_count=sum(not p["tag"] for p in active),import_count=sum(p["import_opening"] for p in products),ledger_value=sum(p["price"] for p in purchases)+sum(p["price"]*p["remaining"]/p["start_units"] for p in products if p["import_opening"]),flower=flower,extra=extra,months_active=months_active,
         monthly_average=(sum(x["purchase"] for k,x in monthly.items() if k<=iso[:7])/months_active if months_active else None),
-        cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,
+        cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,schedule_start=schedule,schedule_reports=schedule_reports,next_cycle_start=next_cycle_start,
         projected=remaining-average*days_to if days_to is not None and average else None,
         cycle_reports=cycle_reports,stock_delivery_ratio=(remaining/days_to if days_to else None),
         month_end_days=monthrange(today.year,today.month)[1]-today.day,
@@ -675,9 +739,9 @@ def transaction_csv(events):
           grams(e["after_units"]),cash(e["price_snapshot"]),cash(e["price_snapshot"]*2/e["start_snapshot"]) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
           cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"]) for e in reversed(events)))
 
-def exports(data, history=()):
+def exports(data, history=(), schedule=None):
     products,events,cycles,expenses=data
-    s=summarize(data,history[0] if history else None)
+    s=summarize(data,history[0] if history else None,schedule)
     result={"transactions.csv":transaction_csv(events)}
     result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Remaining grams","Balance basis","Last measured grams","Last measurement UTC","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes"],
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
@@ -688,6 +752,8 @@ def exports(data, history=()):
     result["workbook_reference.csv"]=csv_bytes(["Container ID","Product","Source row","Order QTY","Price GBP","Original remaining grams","Original cost GBP","Tried","Second cost GBP","Good","Opening valuation basis"],((p["id"],p["name"],p["ref"]["row"],p["ref"]["order_qty"],p["ref"]["current_price"],p["ref"]["raw_remaining"],p["ref"]["original_cost"],p["ref"]["tried"],p["ref"]["repeat_cost"],p["ref"]["good"],p["ref"]["valuation_basis"]) for p in products if p["ref"]))
     result["prescriptions.csv"]=csv_bytes(["Cycle ID","Start","End (inclusive)","Next delivery","Allowance grams","Container purchases assigned grams","Recorded cycle usage grams","Purchase value GBP","Recorded usage value GBP","Notes"],
         ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
+    result["prescription_schedule.csv"]=csv_bytes(["Cycle number","Start","End (inclusive)","Expected delivery","Status","Prescribed allowance grams (if recorded for exact dates)","Dated purchases grams","Recorded usage grams","Purchase value GBP","Recorded usage value GBP"],
+        ((x["number"],x["start"],x["end"],x["delivery"],x["status"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"])) for x in s["schedule_reports"]))
     result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
     result["monthly_reports.csv"]=csv_bytes(["Month","Dated flower purchases grams","Dated flower purchase expenditure GBP","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)","Other expenses GBP","Total purchase plus expense GBP","Known period-end grams (current month to date)","Known period-end value GBP","Containers with known balance","Containers without known balance"],
         ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for k,x in s["monthly"].items()))
@@ -721,7 +787,7 @@ def maintain():
         if not (backups/f"{day}.db").exists():
             atomic_backup(backups/f"{day}.db")
         # Derive both current CSVs and daily CSV snapshots from a single DB read transaction.
-        with db() as c: result=exports(dataset(c),historical_imports(c))
+        with db() as c: result=exports(dataset(c),historical_imports(c),schedule_start(c))
         daily_folder=backups/day; daily_folder.mkdir(exist_ok=True,mode=0o700)
         for filename,payload in result.items():
             atomic_write(folder/filename,payload)
@@ -741,10 +807,10 @@ def old_export():
 
 @app.get("/csv/<filename>")
 def download(filename):
-    with db() as c: data=dataset(c); history=historical_imports(c)
+    with db() as c: data=dataset(c); history=historical_imports(c); schedule=schedule_start(c)
     if filename=="transactions.csv": payload=transaction_csv(filter_events(data[1]))
     else:
-        payload=exports(data,history).get(filename)
+        payload=exports(data,history,schedule).get(filename)
         if payload is None: abort(404)
     return Response(payload,mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="{filename}"'})
 
@@ -777,8 +843,9 @@ def home():
     with db() as c:
         data=dataset(c)
         history=historical_imports(c)
+        schedule=schedule_start(c)
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
-    products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None)
+    products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None,schedule)
     period=request.args.get("period",30,type=int); period=period if period in (7,30,90,365) else 30
     today=local_today()
     # Group the longer view by week; underlying CSV retains every daily total.
@@ -806,12 +873,18 @@ def home():
     return render_template("dashboard.html",tab=tab,s=s,products=products,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None)
 
 if __name__=="__main__":
     import sys
-    if len(sys.argv)>1 and sys.argv[1]=="maintenance":
+    if len(sys.argv)>1 and sys.argv[1]=="set-schedule":
+        if len(sys.argv)!=3: sys.exit("Usage: python app.py set-schedule YYYY-MM-DD")
+        try: anchor=save_schedule_start(sys.argv[2])
+        except ValueError as e: sys.exit(str(e))
+        maintain()
+        print(f"Automatic 28-day schedule saved from {anchor}. Expected delivery is the next day.")
+    elif len(sys.argv)>1 and sys.argv[1]=="maintenance":
         while True:
             try: maintain()
             except Exception: log.exception("Maintenance failed; retrying shortly")

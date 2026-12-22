@@ -29,7 +29,7 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 - Overview: current stock, values, a card for every non-archived container with more than 0g remaining (including unassigned NFC tags) and a direct −0.5g manual deduction button on each stocked card, usage trend, delivery countdown, historical daily average and stock projections.
 - Containers: 10g registration, half-gram scans, measured corrections, product metadata, archived containers and reusable tags.
-- Prescription cycles: non-overlapping user-entered dates (defaults 28 days), optional prescribed allowance, attached purchases, expenditure and recorded usage.
+- Prescription cycles: automatic 28-day schedule from a one-time start date, expected delivery one day after each cycle begins, countdown, dated purchases and recorded usage. Original manual cycle records are retained in a collapsed section.
 - Finances: purchase costs separate from usage value, device/consultation expenses, monthly and annual totals, known historical balances, reconciliation.
 - Catalogue: grouped purchase count, ratings, price-per-gram range and repeat purchases.
 - Transactions: paginated search and filters, event types, undo, filtered detailed CSV, timestamped event snapshots.
@@ -49,6 +49,7 @@ The database is authoritative. A local maintenance container refreshes the CSV f
 - daily_reports.csv
 - workbook_reference.csv
 - lifetime_usage.csv
+- prescription_schedule.csv
 
 The database migration adds fields without removing prior rows, records a migration-time opening balance, and retains an additional `data/pre-analytics.db` snapshot. Historical purchase dates, previous balances, tag identities and metadata not captured by the old software are not invented; enter missing purchase dates through Containers. Legacy deductions may include manual corrections. Older costs without snapshots are estimated at current recorded price. Monthly closing inventory is partial when past balance snapshots are unknown. Report dates use Europe/London; exact event times are UTC.
 
@@ -78,3 +79,12 @@ Enter a tag name in the **Assign NFC tags** table. It must match your iPhone Sho
 From **Overview → Lifetime ledger → Import historical usage**, upload the original Excel workbook locally (or enter its cumulative lifetime grams). The importer reads the latest month/year-to-date or lifetime summary in column D of the single matching current `Data ...` sheet; it does not add cumulative rows together. Review the amount and choose the counting policy. The default adds only app deductions recorded after confirmation, for a spreadsheet that already includes existing scans. Select all app usage only if none of those existing scans are included in the spreadsheet.
 
 The baseline is stored to two decimal places, separately from the unchanged half-gram transaction ledger. New valid deductions advance it by 0.5g; reversing a counted deduction removes 0.5g. Reversing an already-excluded pre-import deduction does not change the imported baseline. An identical import with the same policy preserves the existing cutoff. A replacement supersedes the previous baseline and establishes a new cutoff according to the selected policy. Current stock, dated reports, financial totals and the NFC API are unchanged. The active lifetime figure and the audit history of replaced baselines are exported locally in `data/csv/lifetime_usage.csv` and included in database backups. No spreadsheet contents are placed in source code.
+
+
+## Automatic prescription schedule
+
+Open **Prescriptions**, enter the start date of your current cycle, and select **Start automatic schedule**. Alternatively, after upgrading, run `docker compose exec -T tracker python app.py set-schedule YYYY-MM-DD` with your actual start date (use sudo if Docker requires it). The date is stored in the local database, not the repository.
+
+Each cycle starts 28 days after the previous start, ends 27 days after its start (inclusive), and has an expected delivery one day after its start. Dates and countdowns roll over automatically using the UK local date; no new cycles need to be entered manually. Delivery dates are estimates based on the schedule, not confirmations from a pharmacy. The page shows the current cycle, next delivery, the four upcoming cycles and collapsed previous cycles. The Overview uses the same schedule for its countdown and projections.
+
+Usage is grouped by recorded local scan date and purchased stock/cost by dated purchases, excluding imported stock references. The historical lifetime baseline is not allocated to dated cycles, and no usage, purchase or prescription records are manufactured. Existing manually entered records and their product assignments remain in the original table and `prescriptions.csv`. If an original record exactly matches the automatic period, its recorded allowance is displayed for that period only. Automatic periods (including the upcoming dates, with no invented usage) are exported in `prescription_schedule.csv`. Changing the start date recalculates the schedule without changing stock or transactions.
