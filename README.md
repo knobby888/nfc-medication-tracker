@@ -32,7 +32,7 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 - Prescription cycles: automatic 28-day delivery schedule from a one-time prescription date, with delivery the following day and day 1 of each reporting cycle, countdown, dated purchases and recorded usage. Original manual cycle records are retained in a collapsed section.
 - Finances: medication purchase costs separate from usage value, delivery-cycle and annual medication totals, historical expense records, known balances, and reconciliation.
 - Transactions: paginated search and filters, event types, undo, filtered detailed CSV, timestamped event snapshots.
-- NFC & backups: setup instructions, authenticated CSV and SQLite backup downloads.
+- NFC & backups: setup instructions, CSV and SQLite backup downloads.
 
 ## CSV and backups
 
@@ -56,7 +56,7 @@ The database migration adds fields without removing prior rows, records a migrat
 
 ## Security
 
-Local trusted LAN only. Plain HTTP is not encrypted. Never port-forward or expose it to the internet. Keep `.env`, database and CSV records private, and regularly copy backups to a secure separate device. Git ignores the data directory and credentials. Only source code and synthetic tests belong in this public repository.
+The dashboard no longer requires a login. Anyone able to reach port 8088 can view, edit or download ledger data, so restrict access to your trusted LAN. Plain HTTP is not encrypted. Never port-forward or expose it to the internet. The NFC API still requires the existing `X-Scan-Key`, and dashboard forms retain CSRF protection. No `ADMIN_PASSWORD` is needed for startup; existing installations can leave the old value in `.env` for rollback. Keep `.env`, database and CSV records private, and regularly copy backups to a secure separate device. Git ignores the data directory and credentials. Only source code and synthetic tests belong in this public repository.
 
 ## Testing
 
@@ -65,7 +65,7 @@ python -m pip install Flask==3.1.2 gunicorn==23.0.0 tzdata openpyxl==3.1.5 defus
 python -m unittest -v test_tracker.py
 ```
 
-The tests use temporary databases and synthetic products. They cover both previous schemas, scan authentication and compatibility, duplicate concurrency, reversal, correction, reuse, report exports, and views.
+The tests use temporary databases and synthetic products. They cover both previous schemas, password-free dashboard access, scan authentication and compatibility, duplicate concurrency, reversal, correction, reuse, report exports, and views.
 
 ## Import existing workbook and assign tags later
 
@@ -136,7 +136,7 @@ The Overview inventory hero includes six compact live tiles for remaining stock 
 
 ### Wall-mounted iPad kiosk
 
-Open **NFC & backups → iPad kiosk display**. Preview the authenticated `/kiosk` page, or choose Create kiosk link and copy the private URL into a supported webpage screensaver or browser on a trusted local network. A read-only link uses a separately generated random key, not the admin password or scan key. It grants only kiosk HTML and its read-only JSON status endpoint; disabling or regenerating the link revokes the previous key. Never share the link outside the trusted network. Existing HTTP connections are local and not encrypted. No third-party services or assets are used. The optional summary-only URL hides product names and prices on screen; it is a display preference, not a separate permission boundary. The display automatically refreshes every five seconds, uses a UK clock and delivery countdown, and indicates lost connectivity; the hosting iPad/browser controls whether it stays awake. It doesn't control HomeKit or change iPadOS screensaver behavior.
+Open **NFC & backups → iPad kiosk display**. Preview the password-free `/kiosk` page, or choose Create kiosk link and copy the URL into a supported webpage screensaver or browser on a trusted local network. Existing kiosk links use a separately generated random key, not the scan key; disabling or regenerating the link revokes that particular URL. The kiosk layout itself is read-only, but the main dashboard and the ordinary `/kiosk` URL are open to anyone who can reach the service. Never share the link outside the trusted network. Existing HTTP connections are local and not encrypted. No third-party services or assets are used. The optional summary-only URL hides product names and prices on screen; it is a display preference, not a separate permission boundary. The display automatically refreshes every five seconds, uses a UK clock and delivery countdown, and indicates lost connectivity; the hosting iPad/browser controls whether it stays awake. It doesn't control HomeKit or change iPadOS screensaver behavior.
 
 ### Correcting an incorrectly dated purchase
 

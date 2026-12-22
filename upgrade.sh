@@ -40,7 +40,7 @@ ln -sfn "$backup" "$root/latest"
 printf 'Backup saved: %s\n' "$backup"
 docker compose up -d --no-build --force-recreate
 for attempt in $(seq 1 30); do
-  if docker compose exec -T tracker python -c 'import os,urllib.request,base64; a=base64.b64encode(("admin:"+os.environ["ADMIN_PASSWORD"]).encode()).decode(); r=urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8080/",headers={"Authorization":"Basic "+a}),timeout=3); assert r.status==200 and b"Flower Ledger" in r.read()' >/dev/null 2>&1; then
+  if docker compose exec -T tracker python -c 'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:8080/",timeout=3); assert r.status==200 and b"Flower Ledger" in r.read()' >/dev/null 2>&1; then
     printf 'Dashboard is responding. Open http://%s:8088\n' "$(hostname -I | awk '{print $1}')"
     docker compose ps
     printf 'To restore the prior version if necessary: sudo bash rollback.sh\n'

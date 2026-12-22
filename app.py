@@ -15,9 +15,10 @@ ROOT = Path(os.environ.get("TRACKER_DATA", "/data"))
 ROOT.mkdir(parents=True, exist_ok=True)
 DB = ROOT / "tracker.db"
 KEY = os.environ["SCAN_KEY"]
-PASSWORD = os.environ["ADMIN_PASSWORD"]
-CSRF = hmac.new(PASSWORD.encode(), b"tracker-v2-form:" + KEY.encode(), hashlib.sha256).hexdigest()
-app.secret_key = hmac.new(PASSWORD.encode(), b"tracker-session:" + KEY.encode(), hashlib.sha256).digest()
+# The dashboard is password-free on the trusted LAN. Form/session secrets
+# are derived separately from the existing scan key, without exposing it.
+CSRF = hmac.new(KEY.encode(), b"tracker-v2-form", hashlib.sha256).hexdigest()
+app.secret_key = hmac.new(KEY.encode(), b"tracker-session", hashlib.sha256).digest()
 app.config.update(MAX_CONTENT_LENGTH=4*1024*1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
 TZ = ZoneInfo("Europe/London")
 log = logging.getLogger(__name__)
@@ -116,11 +117,8 @@ def kiosk_secret(c):
     return row["value"] if row else None
 
 @app.before_request
-def authenticate():
-    # Only these two files contain public presentation code, never inventory data.
-    if request.endpoint=="static" and request.view_args.get("filename") in ("kiosk.css","kiosk.js"):
-        return
-    # A dedicated, revocable key authorizes precisely two read-only kiosk endpoints.
+def protect_requests():
+    # Keep previously issued kiosk links revocable even without a dashboard login.
     if request.endpoint in ("kiosk_view","kiosk_data") and request.view_args.get("token") is not None:
         token=request.view_args["token"]
         with db() as c: saved=kiosk_secret(c)
@@ -128,11 +126,10 @@ def authenticate():
         return
     if request.endpoint == "scan":
         if not same(request.headers.get("X-Scan-Key"), KEY): abort(403)
-    else:
-        a = request.authorization
-        if not a or a.username != "admin" or not same(a.password, PASSWORD):
-            return Response("Login required", 401, {"WWW-Authenticate": 'Basic realm="Tracker"'})
-        if request.method == "POST" and not same(request.form.get("csrf"), CSRF): abort(403)
+    elif request.method == "POST":
+        # The LAN dashboard is open, but cross-site form submissions still
+        # require the form token. The scan endpoint keeps its original key.
+        if not same(request.form.get("csrf"), CSRF): abort(403)
 
 @app.after_request
 def finish(response):

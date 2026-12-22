@@ -1,5 +1,5 @@
 """Run with: python -m unittest -v test_tracker.py (synthetic data only)."""
-import base64, csv, importlib.util, io, os, sqlite3, tempfile, unittest
+import csv, importlib.util, io, os, sqlite3, tempfile, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import timedelta
@@ -14,13 +14,14 @@ class TrackerTests(unittest.TestCase):
             CREATE TABLE events(id INTEGER PRIMARY KEY,product INTEGER,delta INTEGER,time TEXT DEFAULT CURRENT_TIMESTAMP,undone INTEGER DEFAULT 0);
             INSERT INTO products VALUES(1,'jar01','Legacy flower',19,80);
             INSERT INTO events(product,delta,time) VALUES(1,-1,datetime('now','-2 days'));""")
-        os.environ.update(TRACKER_DATA=str(self.root),SCAN_KEY="scan-test",ADMIN_PASSWORD="admin-test")
+        os.environ.pop("ADMIN_PASSWORD",None)
+        os.environ.update(TRACKER_DATA=str(self.root),SCAN_KEY="scan-test")
         spec=importlib.util.spec_from_file_location("app",Path(__file__).with_name("app.py"))
         self.module=importlib.util.module_from_spec(spec)
         self.module.__name__="app"
         spec.loader.exec_module(self.module)
         self.client=self.module.app.test_client()
-        self.headers={"Authorization":"Basic "+base64.b64encode(b"admin:admin-test").decode()}
+        self.headers={}
         self.scanheaders={"X-Scan-Key":"scan-test"}
 
     def tearDown(self): self.temp.cleanup()
@@ -43,8 +44,25 @@ class TrackerTests(unittest.TestCase):
         self.module.migrate()
         self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='opening'")),1)
 
+    def test_dashboard_access_without_password_or_authentication(self):
+        self.assertNotIn("ADMIN_PASSWORD",os.environ)
+        for path in ("/","/?tab=inventory","/?tab=settings","/live-status","/backup","/csv/inventory.csv","/kiosk"):
+            response=self.client.get(path)
+            self.assertEqual(response.status_code,200,path)
+            self.assertNotIn("WWW-Authenticate",response.headers,path)
+        # A stale cached Basic login does not prevent access.
+        self.assertEqual(self.client.get("/",headers={"Authorization":"Basic Zm9vOmJhcg=="}).status_code,200)
+        # Neither an unauthenticated form without its token nor a keyless scan
+        # can mutate stock. Legitimate browser form submissions still work.
+        self.assertEqual(self.client.post("/use/1").status_code,403)
+        self.assertEqual(self.client.post("/use/1",data={"csrf":"scan-test"}).status_code,403)
+        self.assertEqual(self.client.post("/scan",json={"tag":"jar01"}).status_code,403)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.post("/use/1",return_to="overview").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+
     def test_api_scan_duplicate_undo(self):
-        self.assertEqual(self.client.get("/").status_code,401)
+        self.assertEqual(self.client.get("/").status_code,200)
         self.assertEqual(self.client.post("/scan",json={"tag":"jar01"}).status_code,403)
         self.assertEqual(self.client.post("/scan",json=[],headers=self.scanheaders).status_code,400)
         r=self.scan(); self.assertEqual(r.status_code,200); self.assertEqual(r.json,{"message":"Legacy flower: 0.5g recorded. 9g remaining","remaining":9})
@@ -240,7 +258,7 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("Import your Excel stock list",inventory)
         self.assertIn("Details / correct weight",overview)
         detail_url="/?tab=container&ident=1"
-        self.assertEqual(self.client.get(detail_url).status_code,401)
+        self.assertEqual(self.client.get(detail_url).status_code,200)
         detail=self.client.get(detail_url,headers=self.headers)
         self.assertEqual(detail.status_code,200)
         self.assertIn('id="container-1" data-container-state="stocked"',detail.text)
@@ -499,7 +517,7 @@ class TrackerTests(unittest.TestCase):
         before=self.client.get("/live-status",headers=self.headers)
         self.assertEqual(before.status_code,200)
         self.assertEqual(before.headers["Cache-Control"],"no-store")
-        self.assertEqual(self.client.get("/live-status").status_code,401)
+        self.assertEqual(self.client.get("/live-status").status_code,200)
         self.assertEqual(before.json["today"],"2030-02-02")
         self.assertEqual(self.scan().status_code,200)
         after=self.client.get("/live-status",headers=self.headers).json
@@ -952,12 +970,12 @@ class TrackerTests(unittest.TestCase):
     def test_kiosk_private_read_only_link_and_summary(self):
         from datetime import timedelta
         self.module.save_schedule_start((self.module.local_today()-timedelta(days=3)).isoformat())
-        self.assertEqual(self.client.get('/kiosk').status_code,401)
+        self.assertEqual(self.client.get('/kiosk').status_code,200)
         self.assertEqual(self.client.get('/kiosk/not-a-valid-key').status_code,404)
         self.assertEqual(self.client.get('/kiosk',headers=self.headers).status_code,200)
         with self.client.get('/static/kiosk.css') as response: self.assertEqual(response.status_code,200)
         with self.client.get('/static/kiosk.js') as response: self.assertEqual(response.status_code,200)
-        self.assertEqual(self.client.get('/static/app.js').status_code,401)
+        self.assertEqual(self.client.get('/static/app.js').status_code,200)
         self.assertEqual(self.post('/kiosk/settings',action='enable').status_code,302)
         key=self.read("SELECT value FROM settings WHERE key='kiosk_read_key'")[0]['value']
         self.assertGreaterEqual(len(key),40)
@@ -969,7 +987,6 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn(self.module.CSRF,page.text)
         self.assertNotIn('jar01',page.text)
         self.assertNotIn('scan-test',page.text)
-        self.assertNotIn('admin-test',page.text)
         self.assertNotIn('<form',page.text)
         status=self.client.get('/kiosk/'+key+'/status').json
         self.assertEqual((status['remaining'],status['stock_count'],status['cycle_day']),(9.5,1,3))
@@ -983,11 +1000,12 @@ class TrackerTests(unittest.TestCase):
         for field in ('jars','daily_cost','stock_value','cycle_purchases'):
             self.assertNotIn(field,private_data)
         self.assertEqual(private_data['remaining'],9)
-        self.assertEqual(self.client.get('/?key='+key).status_code,401)
-        self.assertEqual(self.client.get('/backup?key='+key).status_code,401)
-        self.assertEqual(self.client.post('/use/1',data={'key':key}).status_code,401)
+        # Neither the ordinary dashboard nor its backups need a kiosk key now.
+        self.assertEqual(self.client.get('/?key='+key).status_code,200)
+        self.assertEqual(self.client.get('/backup?key='+key).status_code,200)
+        self.assertEqual(self.client.post('/use/1',data={'key':key}).status_code,403)
         self.assertEqual(self.client.post('/scan',headers={'X-Scan-Key':key},json={'tag':'jar01'}).status_code,403)
-        self.assertEqual(self.client.post('/kiosk/settings',data={'action':'disable','key':key}).status_code,401)
+        self.assertEqual(self.client.post('/kiosk/settings',data={'action':'disable','key':key}).status_code,403)
         self.assertEqual(self.post('/kiosk/settings',action='rotate').status_code,302)
         newkey=self.read("SELECT value FROM settings WHERE key='kiosk_read_key'")[0]['value']
         self.assertNotEqual(newkey,key)
@@ -1005,7 +1023,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post("/add",name="Older flower",tag="jar02",price="80",purchased=today.isoformat()).status_code,302)
         ident=self.read("SELECT id FROM products WHERE tag='jar02'")[0]["id"]
         self.assertEqual(self.scan("jar02").status_code,200)
-        self.assertEqual(self.client.get(f"/purchase-date/{ident}").status_code,401)
+        self.assertEqual(self.client.get(f"/purchase-date/{ident}").status_code,200)
         self.assertIn("Correct purchase date",self.client.get(f"/purchase-date/{ident}",headers=self.headers).text)
         def summary():
             with self.module.db() as c: return self.module.summarize(self.module.dataset(c),schedule=anchor)
