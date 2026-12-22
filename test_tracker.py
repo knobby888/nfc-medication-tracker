@@ -578,4 +578,58 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len(self.read("SELECT * FROM products WHERE restocked_from=1")),1)
         self.assertEqual(self.read("SELECT COUNT(*) AS n FROM events WHERE kind='registered'")[0]["n"],2)
 
+    def test_empty_container_stays_in_list_and_restock_keeps_tag(self):
+        self.assertEqual(self.post("/correct/1",grams="0.5").status_code,302)
+        self.assertEqual(self.scan().json["remaining"],0)
+        old=self.read("SELECT * FROM products WHERE id=1")[0]
+        self.assertEqual((old["remaining"],old["archived"],old["tag"]),(0,0,"jar01"))
+        self.assertEqual(self.scan().json["message"],"Container empty")
+        overview=self.client.get("/",headers=self.headers).text
+        self.assertNotIn('data-stock-id="1"',overview)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn('id="container-1" data-container-state="empty"',html)
+        self.assertIn('id="restock-1"',html)
+        self.assertIn('name="tag" value="jar01"',html)
+        self.assertNotIn("Archive &amp; release tag",html)
+        self.assertNotIn("Archived containers",html)
+        self.assertNotIn('action="/archive/',html)
+        self.assertEqual(self.post("/restock/1",price="72",tag="jar01").status_code,302)
+        new=self.read("SELECT * FROM products WHERE restocked_from=1")[0]
+        self.assertEqual((new["tag"],new["remaining"],new["price"]),("jar01",20,72))
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertNotIn('id="container-1"',html)
+        self.assertIn(f'id="container-{new["id"]}" data-container-state="stocked"',html)
+        self.assertIn('2</b> times ordered',html)
+        self.assertEqual(self.read("SELECT price FROM products WHERE id=1")[0]["price"],80)
+        self.assertTrue((self.root/"csv"/"transactions.csv").exists())
+
+    def test_previous_archived_empty_visible_once_and_assign_restock_link(self):
+        import re
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/archive/1").status_code,302)
+        self.assertEqual(self.post("/add",name="Legacy flower",tag="jar02",price="70").status_code,302)
+        ident=self.read("SELECT id FROM products WHERE tag='jar02'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{ident}",grams="0").status_code,302)
+        self.assertEqual(self.post(f"/archive/{ident}").status_code,302)
+        self.assertEqual(self.post("/add",name="Unassigned empty",price="60").status_code,302)
+        empty=self.read("SELECT id FROM products WHERE name='Unassigned empty'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{empty}",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Unassigned stocked",price="65").status_code,302)
+        stocked=self.read("SELECT id FROM products WHERE name='Unassigned stocked'")[0]["id"]
+        result=self.client.get("/?tab=inventory",headers=self.headers)
+        self.assertEqual(result.status_code,200)
+        html=result.text
+        self.assertNotIn('id="container-1"',html)
+        self.assertIn(f'id="container-{ident}" data-container-state="empty"',html)
+        self.assertIn(f'id="restock-{ident}"',html)
+        empty_form=re.search(r'action="/assign/'+str(empty)+r'".*?</form>',html).group(0)
+        self.assertIn('>Assign</button>',empty_form)
+        self.assertIn(f'data-restock-link href="#restock-{empty}"',empty_form)
+        stocked_form=re.search(r'action="/assign/'+str(stocked)+r'".*?</form>',html).group(0)
+        self.assertNotIn("data-restock-link",stocked_form)
+        self.assertNotIn("Archived containers",html)
+        self.assertNotIn('action="/archive/',html)
+        # No migration changes the historical records or their values.
+        self.assertEqual(self.read("SELECT COUNT(*) n FROM products")[0]["n"],4)
+
 if __name__=="__main__": unittest.main()

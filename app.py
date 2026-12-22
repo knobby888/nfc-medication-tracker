@@ -732,6 +732,20 @@ def annotate_order_counts(products):
             p["restock_tag"]=tag if tag and used_tags.get(tag,p["id"])==p["id"] else ""
     return products
 
+def container_tiles(products):
+    """One current inventory list; retain superseded purchase rows only in history."""
+    active=[p for p in products if not p["archived"]]
+    represented={product_key(p["name"]) for p in active}
+    # Bring older, empty catalogue entries back into view when there is no
+    # current container for that strain. Never revive their historical stock or
+    # take an NFC tag from another container.
+    visible=list(active)
+    for p in sorted(products,key=lambda row:row["id"],reverse=True):
+        key=product_key(p["name"])
+        if p["archived"] and p["remaining"]==0 and not p["restocked_to"] and key not in represented:
+            visible.append(p); represented.add(key)
+    return sorted(visible,key=lambda p:(p["remaining"]<=0,product_key(p["name"]),-p["id"]))
+
 def dataset(c):
     products=[dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]
     events=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC")]
@@ -1111,7 +1125,7 @@ def home():
     source_product=next((p for p in products if p["id"]==template_id),None)
     new_defaults={k:source_product[k] for k in ("name","manufacturer","thc","cbd","batch","rating","price")} if source_product else {}
     if new_defaults: new_defaults.update(batch="",purchased=s["today"],notes="")
-    return render_template("dashboard.html",tab=tab,s=s,products=products,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
+    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=container_tiles(products),new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
