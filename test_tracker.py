@@ -427,4 +427,55 @@ class TrackerTests(unittest.TestCase):
         for tab in ("overview","cycles","finance"):
             self.assertEqual(self.client.get("/?tab="+tab,headers=self.headers).status_code,200)
 
+    def test_live_countdown_and_fractional_rates(self):
+        from datetime import datetime, timezone
+        self.module.now=lambda:datetime(2030,1,15,12,30,tzinfo=timezone.utc)
+        self.module.save_schedule_start("2030-01-05")
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time='2030-01-07 12:00:00' WHERE id=1")
+        with self.module.db() as c:
+            s=self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
+            clock=self.module.live_clock(s,self.module.live_revision(c))
+        self.assertEqual(clock["target_date"],"2030-02-03")
+        self.assertEqual(self.module.countdown_string(clock["target_ms"],clock["now_ms"]),"18d 11h 30m 00s")
+        values=self.module.live_values(clock,clock["now_ms"])
+        self.assertAlmostEqual(values["forecast_days"],18+11.5/24)
+        self.assertAlmostEqual(values["average"],.5/(9+12.5/24))
+        self.assertAlmostEqual(values["stock_delivery_ratio"],9.5/values["forecast_days"])
+        one_hour_later=self.module.live_values(clock,clock["now_ms"]+3600000)
+        self.assertAlmostEqual(values["forecast_days"]-one_hour_later["forecast_days"],1/24)
+        self.assertGreater(one_hour_later["stock_delivery_ratio"],values["stock_delivery_ratio"])
+        self.assertEqual(s["cycle_use"],.5)
+        resp=self.client.get("/",headers=self.headers)
+        self.assertEqual(resp.status_code,200,resp.text)
+        self.assertIn('data-live-days>18</b>',resp.text)
+        self.assertIn('data-live-time>11h 30m 00s',resp.text)
+        self.assertIn('data-live-value="stock_delivery_ratio"',resp.text)
+
+    def test_live_status_detects_scans_and_midnight_rollover(self):
+        from datetime import datetime, timezone
+        self.module.now=lambda:datetime(2030,2,2,23,59,59,tzinfo=timezone.utc)
+        self.module.save_schedule_start("2030-01-05")
+        before=self.client.get("/live-status",headers=self.headers)
+        self.assertEqual(before.status_code,200)
+        self.assertEqual(before.headers["Cache-Control"],"no-store")
+        self.assertEqual(self.client.get("/live-status").status_code,401)
+        self.assertEqual(before.json["today"],"2030-02-02")
+        self.assertEqual(self.scan().status_code,200)
+        after=self.client.get("/live-status",headers=self.headers).json
+        self.assertNotEqual(before.json["revision"],after["revision"])
+        self.module.now=lambda:datetime(2030,2,3,0,0,0,tzinfo=timezone.utc)
+        rollover=self.client.get("/live-status",headers=self.headers).json
+        self.assertEqual(rollover["today"],"2030-02-03")
+        self.assertEqual(rollover["revision"],after["revision"])
+        with self.module.db() as c:
+            s=self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
+            clock=self.module.live_clock(s,self.module.live_revision(c))
+        self.assertEqual(s["cycle"]["day"],1)
+        self.assertEqual(clock["target_date"],"2030-03-03")
+        self.assertEqual(self.module.countdown_string(clock["target_ms"],clock["now_ms"]),"28d 00h 00m 00s")
+        self.assertEqual(self.module.live_values(clock,clock["now_ms"])["forecast_days"],28)
+        self.assertEqual(self.module.uk_midnight_ms("2030-04-01")-self.module.uk_midnight_ms("2030-03-31"),23*3600000)
+        self.assertEqual(self.module.uk_midnight_ms("2030-10-28")-self.module.uk_midnight_ms("2030-10-27"),25*3600000)
+
 if __name__=="__main__": unittest.main()

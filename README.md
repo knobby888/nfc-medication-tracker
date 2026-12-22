@@ -91,3 +91,13 @@ Usage is grouped by recorded local scan date and purchased stock/cost by dated p
 
 
 Delivery-cycle statistics replace calendar-month statistics on the Overview and Finances pages. The default usage chart runs from delivery day through today; daily usage/cost averages use elapsed delivery-cycle days and the seven-day value is capped at the current cycle start. Forecasts use the cycle-to-date rate; alternate chart windows are explicitly rolling. Finance reports group dated purchases and expenses by their recorded dates, and calculate average purchase spend over completed scheduled cycles only. Earlier records remain in lifetime totals, daily and calendar exports; they are not retrospectively attributed to unconfigured delivery cycles. Calendar-month and annual CSVs remain available for compatibility. The schedule uses expected dates and does not infer an actual late or early delivery.
+
+## Live countdown and dashboard updates
+
+The Overview and Prescriptions pages count down to UK midnight at the next scheduled delivery date, updating every second. On delivery day the current cycle has already started, so the clock counts toward the following delivery. No delivery time is assumed. The countdown uses server time and absolute timestamps, including the UK daylight-saving clock changes.
+
+The visible Overview, Prescriptions and Finances pages check for changes every five seconds and refresh read-only regions when scans, other ledger writes or a UK date rollover occur. Open entry forms are not replaced. Updates pause in hidden tabs and resume when the page is visible; the status line indicates connection failures. This works entirely on the local network. The inventory page's per-container time ratio uses its loaded stock snapshot.
+
+Live inventory projections use the precise fractional days until the next delivery. Cycle-to-date rates use recorded usage and elapsed cycle time in 24-hour units, with a one-day minimum denominator to avoid extreme first-day estimates. These are inventory estimates, not dosage guidance. Actual stock and recorded usage never change because time passes; only recorded transactions change balances. The dated CSV reports and lifetime history retain their original transaction-based calculations.
+
+Test the server with `python -m unittest -v test_tracker.py` and the clock and simulated browser refresh with `node test_live.js`.

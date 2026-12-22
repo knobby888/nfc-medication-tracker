@@ -857,6 +857,62 @@ def user_error(e):
     if request.endpoint=="scan": return jsonify(message=e.description),e.code
     return render_template("error.html",message=e.description),e.code
 
+def uk_midnight_ms(day):
+    """A UK calendar date's midnight as an absolute UTC instant, including DST."""
+    return int(datetime.combine(date.fromisoformat(day),datetime.min.time(),tzinfo=TZ).timestamp()*1000)
+
+def live_revision(c):
+    # Normal writes append immutable ledger records; settings and manual cycles can
+    # be edited in place. Compare a compact fingerprint in the same DB snapshot.
+    changes=[]
+    for table in ("events","expenses","historical_usage_imports","products"):
+        changes.append(tuple(c.execute(f"SELECT COUNT(*),COALESCE(MAX(id),0) FROM {table}").fetchone()))
+    changes.extend([tuple(r) for r in c.execute("SELECT * FROM cycles ORDER BY id")])
+    changes.extend([tuple(r) for r in c.execute("SELECT key,value FROM settings ORDER BY key")])
+    return hashlib.sha256(json.dumps(changes,ensure_ascii=False).encode()).hexdigest()
+
+def live_clock(s,revision):
+    # On delivery day the current cycle has already begun at UK midnight;
+    # its next delivery target is the following cycle, not zero days away.
+    target=s["next_cycle_start"] if s["schedule_start"] else s["next_delivery"]
+    cycle_start=s["cycle"]["start"] if s["schedule_start"] and s["cycle"] else None
+    return dict(revision=revision,today=s["today"],now_ms=int(now().timestamp()*1000),
+        target_date=target,target_ms=uk_midnight_ms(target) if target else None,
+        rollover_ms=uk_midnight_ms((date.fromisoformat(s["today"])+timedelta(days=1)).isoformat()),
+        cycle_start_ms=uk_midnight_ms(cycle_start) if cycle_start else None,
+        scheduled=bool(s["schedule_start"]),remaining=s["remaining"],cycle_use=s["cycle_use"],cycle_cost=s["cycle_cost"],
+        calendar_average=s["average"],calendar_daily_cost=s["daily_cost"])
+
+def live_values(clock,instant_ms):
+    day_ms=86400000
+    days=max(0,(clock["target_ms"]-instant_ms)/day_ms) if clock["target_ms"] is not None else None
+    average=clock["calendar_average"]; daily_cost=clock["calendar_daily_cost"]
+    if clock["scheduled"]:
+        if clock["cycle_start_ms"] is not None:
+            # A partial first day is too short to extrapolate a daily rate reliably.
+            elapsed=max(1,(instant_ms-clock["cycle_start_ms"])/day_ms)
+            average=clock["cycle_use"]/elapsed; daily_cost=clock["cycle_cost"]/elapsed
+        else: average=daily_cost=0
+    remaining=clock["remaining"]
+    return dict(average=average,daily_cost=daily_cost,forecast_days=days,
+        stock_days=remaining/average if average else None,
+        projected=remaining-average*days if days is not None and average else None,
+        stock_delivery_ratio=remaining/days if days else None)
+
+def countdown_string(target_ms,instant_ms):
+    if target_ms is None: return "—"
+    seconds=max(0,math.ceil((target_ms-instant_ms)/1000))
+    days,seconds=divmod(seconds,86400)
+    hours,seconds=divmod(seconds,3600)
+    minutes,seconds=divmod(seconds,60)
+    return f"{days}d {hours:02d}h {minutes:02d}m {seconds:02d}s"
+
+@app.get("/live-status")
+def live_status():
+    with db() as c: revision=live_revision(c)
+    instant=now()
+    return jsonify(revision=revision,today=instant.astimezone(TZ).date().isoformat(),now_ms=int(instant.timestamp()*1000))
+
 @app.get("/")
 def home():
     tab=request.args.get("tab","overview")
@@ -866,7 +922,11 @@ def home():
         history=historical_imports(c)
         schedule=schedule_start(c)
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
+        revision=live_revision(c)
     products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None,schedule)
+    clock=live_clock(s,revision)
+    s.update(live_values(clock,clock["now_ms"]))
+    countdown=countdown_string(clock["target_ms"],clock["now_ms"])
     requested=request.args.get("period","cycle" if schedule else "28")
     period=int(requested) if requested in ("7","28","30","90","365") else "cycle"
     today=date.fromisoformat(s["today"])
@@ -897,7 +957,7 @@ def home():
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
-        legacy_allowance=old_allowance["value"] if old_allowance else None)
+        legacy_allowance=old_allowance["value"] if old_allowance else None,clock=clock,countdown=countdown)
 
 if __name__=="__main__":
     import sys
