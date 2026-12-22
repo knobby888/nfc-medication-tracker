@@ -812,6 +812,18 @@ def container_tiles(products):
     return sorted(visible,key=lambda p:(p["remaining"]<=0,product_key(p["name"]),-p["id"]))
 
 
+def product_jump_links(tiles):
+    """One alphabetical jump link per strain, pointing to its first stocked tile if possible."""
+    groups={}
+    for p in tiles:
+        key=product_key(p["name"])
+        link=groups.setdefault(key,dict(id=p["id"],name=p["name"],stocked=bool(p["remaining"]),count=0))
+        link["count"]+=1
+        if p["remaining"] and not link["stocked"]:
+            link.update(id=p["id"],name=p["name"],stocked=True)
+    return [groups[k] for k in sorted(groups)]
+
+
 def dataset(c):
     products=[dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]
     events=[dict(r) for r in c.execute("SELECT * FROM events ORDER BY id DESC")]
@@ -1155,7 +1167,8 @@ def live_status():
 @app.get("/")
 def home():
     tab=request.args.get("tab","overview")
-    if tab not in ("overview","inventory","cycles","finance","catalogue","history","settings"): tab="overview"
+    if tab=="catalogue": return redirect(url_for("home",tab="inventory"))
+    if tab not in ("overview","inventory","cycles","finance","history","settings"): tab="overview"
     with db() as c:
         data=dataset(c)
         history=historical_imports(c)
@@ -1194,7 +1207,8 @@ def home():
     source_product=next((p for p in products if p["id"]==template_id),None)
     new_defaults={k:source_product[k] for k in ("name","manufacturer","thc","cbd","batch","rating","price")} if source_product else {}
     if new_defaults: new_defaults.update(batch="",purchased=s["today"],notes="")
-    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=container_tiles(products),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
+    tiles=container_tiles(products)
+    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=tiles,product_links=product_jump_links(tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),

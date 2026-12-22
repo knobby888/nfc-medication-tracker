@@ -62,3 +62,20 @@ console.log("Live clock and fractional forecast tests passed.");
   console.log("Simulated dashboard polling, clock ticks and read-only fragment refresh passed.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
 
+
+// Product index search filters only the jump links, preserving ordinary anchor navigation.
+{
+  const vm=require("node:vm"),fs=require("node:fs"),path=require("node:path");
+  const links=["Apple flower","Legacy flower","Zebra flower"].map(productName=>({dataset:{productName},hidden:false}));
+  let filter;
+  const input={value:"",addEventListener:(event,fn)=>{if(event==="input")filter=fn;}};
+  const empty={hidden:true};
+  const document={documentElement:{classList:{add(){}}},querySelectorAll:selector=>selector==="[data-product-name]"?links:[],
+    getElementById:id=>id==="product-search"?input:id==="product-search-empty"?empty:null};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"static","app.js"),"utf8"),{document});
+  input.value="  LEGACY ";filter();
+  assert.deepEqual(links.map(link=>link.hidden),[true,false,true]);assert.equal(empty.hidden,true);
+  input.value="no match";filter();assert.equal(empty.hidden,false);
+  input.value="";filter();assert.deepEqual(links.map(link=>link.hidden),[false,false,false]);assert.equal(empty.hidden,true);
+  console.log("Product index search and clear tests passed.");
+}

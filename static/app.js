@@ -9,3 +9,19 @@
     catch(e){const range=document.createRange();range.selectNodeContents(document.getElementById(btn.dataset.copy));const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);btn.textContent='Select & copy';}
   }));
 })();
+
+// Search the compact alphabetical index; links still work without JavaScript.
+const productSearch=document.getElementById('product-search');
+if(productSearch){
+  const links=[...document.querySelectorAll('[data-product-name]')];
+  const empty=document.getElementById('product-search-empty');
+  productSearch.addEventListener('input',()=>{
+    const q=productSearch.value.trim().toLocaleLowerCase();
+    let found=0;
+    links.forEach(link=>{
+      link.hidden=!link.dataset.productName.toLocaleLowerCase().includes(q);
+      if(!link.hidden)found++;
+    });
+    if(empty)empty.hidden=found>0;
+  });
+}

@@ -77,7 +77,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post("/add",name="=formula",tag="jar02",price="60",purchased=today.isoformat(),cycle_id="1").status_code,302)
         self.assertEqual(self.scan("jar02").status_code,200)
         self.assertEqual(self.post("/expense",date=today.isoformat(),category="Consultation",description="Consultation",amount="49.99").status_code,302)
-        for tab in ("overview","inventory","cycles","finance","catalogue","history","settings"):
+        for tab in ("overview","inventory","cycles","finance","history","settings"):
             self.assertEqual(self.client.get("/?tab="+tab,headers=self.headers).status_code,200,tab)
         with self.module.db() as c: data=self.module.dataset(c)
         s=self.module.summarize(data)
@@ -807,5 +807,35 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(stats["flower"],350)
         self.assertEqual(stats["remaining"],29)
         self.assertEqual(self.read("SELECT * FROM events WHERE product=? AND kind='tag_released'",(other,))[0]["tag_snapshot"],"jar02")
+
+    def test_product_index_and_removed_catalogue(self):
+        import re
+        # The existing stock wins the jump target over a second empty jar.
+        self.assertEqual(self.post("/add",name="legacy flower",price="60").status_code,302)
+        ident=self.read("SELECT id FROM products WHERE name='legacy flower'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{ident}",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Apple flower",price="65").status_code,302)
+        self.assertEqual(self.post("/add",name="Zebra flower",price="66").status_code,302)
+        # Provide a real workbook reference without changing any stock or order logic.
+        import json
+        with self.module.db(True) as c:
+            c.execute("UPDATE products SET workbook_ref=? WHERE id=1",(json.dumps(dict(row=2,tried=7,order_qty=10,current_price=80,raw_remaining=9.5,original_cost=80,repeat_cost=70,good="yes",valuation_basis="Reference")),))
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertNotIn("Original spreadsheet information",html)
+        self.assertNotIn("Product catalogue",html)
+        self.assertIn('id="product-search"',html)
+        index=re.search(r'<div class="product-links".*?</div>',html,re.S).group(0)
+        self.assertEqual(re.findall(r'data-product-name="([^"]+)"',index),["Apple flower","Legacy flower","Zebra flower"])
+        self.assertIn('data-product-name="Legacy flower" href="#container-1"',index)
+        self.assertIn("Legacy flower <small>(2)</small>",index)
+        self.assertNotIn(f'href="#container-{ident}"',index)
+        for target in re.findall(r'href="#(container-\d+)"',index):
+            self.assertIn(f'id="{target}"',html)
+        self.assertIn("8</b> times ordered",html)
+        response=self.client.get("/?tab=catalogue",headers=self.headers)
+        self.assertEqual(response.status_code,302)
+        self.assertTrue(response.location.endswith("tab=inventory"))
+        self.assertEqual(self.client.get("/csv/workbook_reference.csv",headers=self.headers).status_code,200)
+        self.assertEqual(self.client.get("/csv/order_counts.csv",headers=self.headers).status_code,200)
 
 if __name__=="__main__": unittest.main()
