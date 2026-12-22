@@ -204,7 +204,7 @@ def add():
             ident=c.execute("INSERT INTO products("+",".join(fields)+") VALUES("+",".join("?" for _ in fields)+")",tuple(fields.values())).lastrowid
             p=get_product(c,ident)
             record(c,p,"registered",starting,0,starting,detail="New container")
-    except sqlite3.IntegrityError: abort(409,"Tag already assigned. Archive the empty container first.")
+    except sqlite3.IntegrityError: abort(409,"Tag already assigned. Restock the existing empty container or choose another tag.")
     flash("10g container registered.")
     return redirect(url_for("home",tab="inventory"))
 
@@ -214,11 +214,18 @@ def assign_tag(ident):
     if tag.startswith("archived:"): abort(400,"Reserved tag prefix")
     try:
         with db(True) as c:
+            p=get_product(c,ident,False)
+            if p["archived"]:
+                # Restore an old empty container on explicit assignment only.
+                # A previous purchase that has a replacement remains history.
+                if p["remaining"]!=0 or c.execute("SELECT 1 FROM products WHERE restocked_from=?",(ident,)).fetchone():
+                    abort(409,"This purchase is historical; assign the tag to its current container")
+            elif p["tag"]:
+                abort(409,"This container already has a tag")
+            was_archived=p["archived"]
+            c.execute("UPDATE products SET tag=?,original_tag=?,archived=0 WHERE id=?",(tag,tag,ident))
             p=get_product(c,ident)
-            if p["tag"]: abort(409,"This container already has a tag")
-            c.execute("UPDATE products SET tag=?,original_tag=? WHERE id=?",(tag,tag,ident))
-            p=get_product(c,ident)
-            record(c,p,"tag_assigned",0,p["remaining"],p["remaining"],detail="NFC tag assigned; balance unchanged")
+            record(c,p,"tag_assigned",0,p["remaining"],p["remaining"],detail="Previously archived empty container restored and NFC tag assigned; balance unchanged" if was_archived else "NFC tag assigned; balance unchanged")
     except sqlite3.IntegrityError: abort(409,"Tag already assigned to another container")
     flash(f"Tag {tag} assigned.")
     return redirect(url_for("home",tab="inventory"))
@@ -733,18 +740,11 @@ def annotate_order_counts(products):
     return products
 
 def container_tiles(products):
-    """One current inventory list; retain superseded purchase rows only in history."""
-    active=[p for p in products if not p["archived"]]
-    represented={product_key(p["name"]) for p in active}
-    # Bring older, empty catalogue entries back into view when there is no
-    # current container for that strain. Never revive their historical stock or
-    # take an NFC tag from another container.
-    visible=list(active)
-    for p in sorted(products,key=lambda row:row["id"],reverse=True):
-        key=product_key(p["name"])
-        if p["archived"] and p["remaining"]==0 and not p["restocked_to"] and key not in represented:
-            visible.append(p); represented.add(key)
+    """Display every current or reusable empty container; hide replaced purchases."""
+    visible=[p for p in products if not p["archived"] or
+             (p["remaining"]==0 and not p["restocked_to"])]
     return sorted(visible,key=lambda p:(p["remaining"]<=0,product_key(p["name"]),-p["id"]))
+
 
 def dataset(c):
     products=[dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC")]

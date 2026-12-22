@@ -603,7 +603,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT price FROM products WHERE id=1")[0]["price"],80)
         self.assertTrue((self.root/"csv"/"transactions.csv").exists())
 
-    def test_previous_archived_empty_visible_once_and_assign_restock_link(self):
+    def test_all_previously_archived_empty_visible_and_assign_restock_link(self):
         import re
         self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
         self.assertEqual(self.post("/archive/1").status_code,302)
@@ -619,8 +619,13 @@ class TrackerTests(unittest.TestCase):
         result=self.client.get("/?tab=inventory",headers=self.headers)
         self.assertEqual(result.status_code,200)
         html=result.text
-        self.assertNotIn('id="container-1"',html)
+        # Both distinct archived containers are present, despite identical names.
+        self.assertIn('id="container-1" data-container-state="empty"',html)
         self.assertIn(f'id="container-{ident}" data-container-state="empty"',html)
+        for archived in (1,ident):
+            legacy_form=re.search(r'action="/assign/'+str(archived)+r'".*?</form>',html).group(0)
+            self.assertIn('>Assign</button>',legacy_form)
+            self.assertIn(f'data-restock-link href="#restock-{archived}"',legacy_form)
         self.assertIn(f'id="restock-{ident}"',html)
         empty_form=re.search(r'action="/assign/'+str(empty)+r'".*?</form>',html).group(0)
         self.assertIn('>Assign</button>',empty_form)
@@ -631,5 +636,20 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn('action="/archive/',html)
         # No migration changes the historical records or their values.
         self.assertEqual(self.read("SELECT COUNT(*) n FROM products")[0]["n"],4)
+        # Explicitly assigning a tag restores only the chosen empty container.
+        count_before=self.read("SELECT COUNT(*) n FROM products")[0]["n"]
+        self.assertEqual(self.post("/assign/1",tag="jar01").status_code,302)
+        restored=self.read("SELECT * FROM products WHERE id=1")[0]
+        self.assertEqual((restored["archived"],restored["remaining"],restored["tag"],restored["price"]),(0,0,"jar01",80))
+        self.assertEqual(self.read("SELECT COUNT(*) n FROM products")[0]["n"],count_before)
+        self.assertEqual(self.scan("jar01").json["message"],"Container empty")
+        self.assertEqual(self.post(f"/assign/{ident}",tag="jar01").status_code,409)
+        self.assertEqual(self.read("SELECT archived FROM products WHERE id=?",(ident,))[0]["archived"],1)
+        self.assertEqual(self.post("/restock/1",price="72",tag="jar01").status_code,302)
+        self.assertEqual(self.post("/assign/1",tag="jar03").status_code,409)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertNotIn('id="container-1"',html)
+        self.assertNotIn('action="/assign/1"',html)
+        self.assertIn(f'id="container-{ident}" data-container-state="empty"',html)
 
 if __name__=="__main__": unittest.main()
