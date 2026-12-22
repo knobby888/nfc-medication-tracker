@@ -80,6 +80,24 @@ console.log("Live clock and fractional forecast tests passed.");
   console.log("Product index search and clear tests passed.");
 }
 
+// Earlier inventory bookmarks for stocked jars now lead to the individual details.
+{
+  const vm=require("node:vm"),fs=require("node:fs"),path=require("node:path");
+  const source=fs.readFileSync(path.join(__dirname,"static","app.js"),"utf8");
+  function destination(hash,emptyPage,hasTile){
+    let result=null;
+    const document={documentElement:{classList:{add(){}}},querySelectorAll:()=>[],
+      getElementById:id=>id==="empty-container-list"&&emptyPage||id==="container-12"&&hasTile?{}:null};
+    vm.runInNewContext(source,{document,location:{hash,replace:url=>{result=url;}}});
+    return result;
+  }
+  assert.equal(destination("#container-12",true,false),"/?tab=container&ident=12");
+  assert.equal(destination("#container-12",true,true),null);
+  assert.equal(destination("#container-12",false,false),null);
+  assert.equal(destination("#new",true,false),null);
+  console.log("Legacy container bookmark and normal inventory anchor tests passed.");
+}
+
 // Read-only kiosk refresh, UK delivery countdown and link revocation.
 (async()=>{
   const {countdown}=require("./static/kiosk.js");

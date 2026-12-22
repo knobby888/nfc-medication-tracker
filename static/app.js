@@ -25,3 +25,9 @@ if(productSearch){
     if(empty)empty.hidden=found>0;
   });
 }
+
+// Keep older bookmarked container anchors useful after separating empty and stocked jars.
+if(document.getElementById("empty-container-list")&&typeof location!=="undefined"){
+  const match=location.hash.match(/^#container-(\d+)$/);
+  if(match&&!document.getElementById("container-"+match[1])) location.replace("/?tab=container&ident="+match[1]);
+}

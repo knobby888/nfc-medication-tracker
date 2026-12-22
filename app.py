@@ -262,7 +262,7 @@ def add():
             record(c,p,"registered",starting,0,starting,detail="New container")
     except sqlite3.IntegrityError: abort(409,"Tag already assigned. Restock the existing empty container or choose another tag.")
     flash("10g container registered.")
-    return redirect(url_for("home",tab="inventory"))
+    return redirect(url_for("home",tab="overview",_anchor=f"container-{ident}"))
 
 @app.post("/assign/<int:ident>")
 def assign_tag(ident):
@@ -588,7 +588,9 @@ def edit(ident):
         changed=", ".join(k for k in fields if old[k]!=p[k])
         if changed: record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Edited: "+changed)
     flash("Container details saved.")
-    return redirect(url_for("home",tab="inventory"))
+    if p["remaining"]>0 and not p["archived"]:
+        return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
+    return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
 
 def deduct(field, value, kind):
     assert field in ("id","tag")
@@ -618,6 +620,10 @@ def use(ident):
     flash(result["message"],"ok" if status==200 else "error")
     if request.form.get("return_to") == "overview":
         return redirect(url_for("home",tab="overview",_anchor="stocked-containers"))
+    if request.form.get("return_to") == "container":
+        if status==200 and result.get("remaining")==0:
+            return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
+        return redirect(url_for("home",tab="container",ident=ident))
     return redirect(url_for("home",tab="inventory"))
 
 @app.route("/cancel-container/<int:ident>",methods=["GET","POST"])
@@ -652,7 +658,9 @@ def correct(ident):
         c.execute("UPDATE products SET remaining=? WHERE id=?",(n,ident))
         record(c,p,"correction",n-p["remaining"],p["remaining"],n,detail=clean("reason",250))
     flash("Measured balance recorded.")
-    return redirect(url_for("home",tab="inventory"))
+    if n>0:
+        return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
+    return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
 
 @app.post("/undo/<int:ident>")
 def undo(ident):
@@ -694,9 +702,13 @@ def restock(ident):
     try:
         with db(True) as c:
             old=get_product(c,ident,False)
-            successor=c.execute("SELECT id FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone()
+            successor=c.execute("SELECT id,remaining,archived FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone()
             if successor:
                 new_id=successor["id"]
+                if successor["archived"]:
+                    destination=url_for("home",tab="inventory")
+                else:
+                    destination=url_for("home",tab="overview" if successor["remaining"]>0 else "inventory",_anchor=f"container-{new_id}")
                 flash("This container was already restocked; no duplicate purchase was made.")
             else:
                 if old["remaining"]!=0: abort(409,"Only an empty or archived container can be restocked")
@@ -708,9 +720,10 @@ def restock(ident):
                 new_id=c.execute("INSERT INTO products("+",".join(fields)+") VALUES("+",".join("?" for _ in fields)+")",tuple(fields.values())).lastrowid
                 p=get_product(c,new_id)
                 record(c,p,"registered",20,0,20,detail=f"Restocked from container #{ident}; new purchase price")
+                destination=url_for("home",tab="overview",_anchor=f"container-{new_id}")
                 flash(f"{p['name']} restocked: 10g added at £{price:.2f}.")
     except sqlite3.IntegrityError: abort(409,"Restock could not be saved; tag or source container already in use")
-    return redirect(url_for("home",tab="inventory",_anchor=f"container-{new_id}"))
+    return redirect(destination)
 
 def schedule_start(c):
     row=c.execute("SELECT value FROM settings WHERE key='prescription_schedule_start'").fetchone()
@@ -1257,7 +1270,7 @@ def kiosk_data(token=None):
 def home():
     tab=request.args.get("tab","overview")
     if tab=="catalogue": return redirect(url_for("home",tab="inventory"))
-    if tab not in ("overview","inventory","cycles","finance","history","settings"): tab="overview"
+    if tab not in ("overview","inventory","container","cycles","finance","history","settings"): tab="overview"
     with db() as c:
         data=dataset(c)
         history=historical_imports(c)
@@ -1265,7 +1278,7 @@ def home():
         schedule=schedule_start(c)
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
         revision=live_revision(c)
-        tags=tag_pool(c) if tab in ("inventory","settings") else []
+        tags=tag_pool(c) if tab in ("inventory","container","settings") else []
         kiosk_key=kiosk_secret(c) if tab=="settings" else None
     products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None,schedule,purchase_history[0] if purchase_history else None)
     clock=live_clock(s,revision)
@@ -1298,7 +1311,15 @@ def home():
     new_defaults={k:source_product[k] for k in ("name","manufacturer","thc","cbd","batch","rating","price")} if source_product else {}
     if new_defaults: new_defaults.update(batch="",purchased=s["today"],notes="")
     tiles=container_tiles(products)
-    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=tiles,product_links=product_jump_links(tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
+    empty_tiles=[p for p in tiles if p["remaining"]==0]
+    selected_container=None
+    if tab=="container":
+        ident=request.args.get("ident",type=int)
+        selected_container=next((p for p in tiles if p["id"]==ident),None)
+        if not selected_container: abort(404,"Current container not found")
+        if not selected_container["remaining"]:
+            return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
+    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=empty_tiles,selected_container=selected_container,product_links=product_jump_links(empty_tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,kiosk_key=kiosk_key,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_purchases.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),

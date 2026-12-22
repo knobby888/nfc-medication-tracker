@@ -226,6 +226,44 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
         self.assertEqual(self.post("/use/1",return_to="https://example.com").location,"/?tab=inventory")
 
+    def test_stock_and_restock_views_are_disjoint(self):
+        response=self.post("/add",name="Another flower",price="65")
+        other=self.read("SELECT id FROM products WHERE name='Another flower'")[0]["id"]
+        self.assertEqual(response.location,f"/?tab=overview#container-{other}")
+        overview=self.client.get(response.location,headers=self.headers).text
+        inventory=self.client.get("/?tab=inventory",headers=self.headers).text
+        for ident in (1,other):
+            self.assertIn(f'data-stock-id="{ident}"',overview)
+            self.assertNotIn(f'id="container-{ident}"',inventory)
+        self.assertIn("No empty containers to restock",inventory)
+        self.assertIn("Register 10g container",inventory)
+        self.assertIn("Import your Excel stock list",inventory)
+        self.assertIn("Details / correct weight",overview)
+        detail_url="/?tab=container&ident=1"
+        self.assertEqual(self.client.get(detail_url).status_code,401)
+        detail=self.client.get(detail_url,headers=self.headers)
+        self.assertEqual(detail.status_code,200)
+        self.assertIn('id="container-1" data-container-state="stocked"',detail.text)
+        self.assertNotIn(f'id="container-{other}"',detail.text)
+        for action in ("correct","use","edit"):
+            self.assertIn(f'action="/{action}/1"',detail.text)
+        self.assertIn('name="return_to" value="container"',detail.text)
+        self.assertIn("Back to Overview",detail.text)
+        self.assertEqual(self.post("/edit/1",name="Renamed flower",price="80",return_to="container").location,detail_url)
+        self.assertEqual(self.read("SELECT name FROM products WHERE id=1")[0]["name"],"Renamed flower")
+        self.assertEqual(self.post("/correct/1",grams="0.5",return_to="container").location,detail_url)
+        empty_url="/?tab=inventory#container-1"
+        self.assertEqual(self.post("/use/1",return_to="container").location,empty_url)
+        self.assertNotIn('data-stock-id="1"',self.client.get("/?tab=overview",headers=self.headers).text)
+        inventory=self.client.get(empty_url,headers=self.headers).text
+        self.assertIn('id="container-1" data-container-state="empty"',inventory)
+        self.assertIn('id="restock-1"',inventory)
+        self.assertNotIn(f'id="container-{other}"',inventory)
+        self.assertEqual(self.client.get(detail_url,headers=self.headers).location,empty_url)
+        self.assertEqual(self.post("/correct/1",grams="1",return_to="inventory").location,"/?tab=overview#container-1")
+        self.assertNotIn('id="container-1"',self.client.get("/?tab=inventory",headers=self.headers).text)
+        self.assertIn('data-stock-id="1"',self.client.get("/?tab=overview",headers=self.headers).text)
+
     def lifetime_stats(self):
         with self.module.db() as c:
             history=self.module.historical_imports(c)
@@ -595,13 +633,17 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn("Archive &amp; release tag",html)
         self.assertNotIn("Archived containers",html)
         self.assertNotIn('action="/archive/',html)
-        self.assertEqual(self.post("/restock/1",price="72",tag="jar01").status_code,302)
+        response=self.post("/restock/1",price="72",tag="jar01")
+        self.assertEqual(response.status_code,302)
         new=self.read("SELECT * FROM products WHERE restocked_from=1")[0]
+        self.assertEqual(response.location,f'/?tab=overview#container-{new["id"]}')
         self.assertEqual((new["tag"],new["remaining"],new["price"]),("jar01",20,72))
         html=self.client.get("/?tab=inventory",headers=self.headers).text
         self.assertNotIn('id="container-1"',html)
-        self.assertIn(f'id="container-{new["id"]}" data-container-state="stocked"',html)
-        self.assertIn('2</b> times ordered',html)
+        self.assertNotIn(f'id="container-{new["id"]}"',html)
+        overview=self.client.get(response.location,headers=self.headers).text
+        self.assertIn(f'data-stock-id="{new["id"]}"',overview)
+        self.assertIn('2</b> times ordered',overview)
         self.assertEqual(self.read("SELECT price FROM products WHERE id=1")[0]["price"],80)
         self.assertTrue((self.root/"csv"/"transactions.csv").exists())
 
@@ -812,12 +854,15 @@ class TrackerTests(unittest.TestCase):
 
     def test_product_index_and_removed_catalogue(self):
         import re
-        # The existing stock wins the jump target over a second empty jar.
+        # Only empty containers appear in the restock index, even for a stocked strain.
         self.assertEqual(self.post("/add",name="legacy flower",price="60").status_code,302)
         ident=self.read("SELECT id FROM products WHERE name='legacy flower'")[0]["id"]
         self.assertEqual(self.post(f"/correct/{ident}",grams="0").status_code,302)
         self.assertEqual(self.post("/add",name="Apple flower",price="65").status_code,302)
         self.assertEqual(self.post("/add",name="Zebra flower",price="66").status_code,302)
+        for name in ("Apple flower","Zebra flower"):
+            empty=self.read("SELECT id FROM products WHERE name=?",(name,))[0]["id"]
+            self.assertEqual(self.post(f"/correct/{empty}",grams="0").status_code,302)
         # Provide a real workbook reference without changing any stock or order logic.
         import json
         with self.module.db(True) as c:
@@ -826,13 +871,13 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn("Original spreadsheet information",html)
         self.assertNotIn("Product catalogue",html)
         self.assertIn('id="product-search"',html)
-        self.assertLess(html.index('id="product-index"'),html.index('id="container-1"'))
+        self.assertLess(html.index('id="product-index"'),html.index(f'id="container-{ident}"'))
+        self.assertNotIn('id="container-1"',html)
         self.assertLess(html.index('id="new"'),html.index('Import your Excel stock list'))
         index=re.search(r'<div class="product-links".*?</div>',html,re.S).group(0)
-        self.assertEqual(re.findall(r'data-product-name="([^"]+)"',index),["Apple flower","Legacy flower","Zebra flower"])
-        self.assertIn('data-product-name="Legacy flower" href="#container-1"',index)
-        self.assertIn("Legacy flower <small>(2)</small>",index)
-        self.assertNotIn(f'href="#container-{ident}"',index)
+        self.assertEqual(re.findall(r'data-product-name="([^"]+)"',index),["Apple flower","legacy flower","Zebra flower"])
+        self.assertIn(f'data-product-name="legacy flower" href="#container-{ident}"',index)
+        self.assertNotIn('href="#container-1"',index)
         for target in re.findall(r'href="#(container-\d+)"',index):
             self.assertIn(f'id="{target}"',html)
         self.assertIn("8</b> times ordered",html)
