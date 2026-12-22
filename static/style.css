@@ -28,3 +28,5 @@ dl{display:grid;grid-template-columns:1fr auto;gap:9px 12px;margin:14px 0 20px}d
 .assignform .restock-link{display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;min-height:40px;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;color:var(--accent);font-weight:650;flex-shrink:0}.restock-action{scroll-margin-top:16px}
 
 .cancel-link{display:flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:9px;padding:8px;color:var(--warning);font-size:12px;font-weight:650;text-align:center;text-decoration:none}.cancel-link:hover,.cancel-confirm:hover{border-color:var(--warning);text-decoration:none}.cancel-confirm{color:var(--warning);border-color:var(--warning)}
+
+.setup-tag-form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px}.setup-tag-form label{min-width:140px;flex:1;margin:0}.setup-tag-form button{flex-shrink:0;margin-bottom:0}#tag-setup{scroll-margin-top:16px}

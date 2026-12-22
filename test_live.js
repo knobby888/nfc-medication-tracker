@@ -62,16 +62,3 @@ console.log("Live clock and fractional forecast tests passed.");
   console.log("Simulated dashboard polling, clock ticks and read-only fragment refresh passed.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
 
-// Adjacent Restock links open the right form without submitting Assign.
-{
-  const vm=require("node:vm"),fs=require("node:fs"),path=require("node:path");
-  const target={tagName:"DETAILS",open:false};
-  let click;
-  const document={documentElement:{classList:{add(){}}},querySelectorAll:()=>[],
-    getElementById:id=>id==="restock-42"?target:null,
-    addEventListener:(type,fn)=>{if(type==="click")click=fn;}};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"static","app.js"),"utf8"),{document});
-  click({target:{closest:()=>({hash:"#restock-42"})}});
-  assert.equal(target.open,true);
-  console.log("Adjacent Restock link opens the matching form.");
-}

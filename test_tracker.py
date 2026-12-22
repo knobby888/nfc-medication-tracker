@@ -589,7 +589,7 @@ class TrackerTests(unittest.TestCase):
         html=self.client.get("/?tab=inventory",headers=self.headers).text
         self.assertIn('id="container-1" data-container-state="empty"',html)
         self.assertIn('id="restock-1"',html)
-        self.assertIn('name="tag" value="jar01"',html)
+        self.assertIn('<option value="jar01" selected>',html)
         self.assertNotIn("Archive &amp; release tag",html)
         self.assertNotIn("Archived containers",html)
         self.assertNotIn('action="/archive/',html)
@@ -603,7 +603,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT price FROM products WHERE id=1")[0]["price"],80)
         self.assertTrue((self.root/"csv"/"transactions.csv").exists())
 
-    def test_all_previously_archived_empty_visible_and_assign_restock_link(self):
+    def test_all_previously_archived_empty_visible_and_restock_dropdown(self):
         import re
         self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
         self.assertEqual(self.post("/archive/1").status_code,302)
@@ -622,16 +622,15 @@ class TrackerTests(unittest.TestCase):
         # Both distinct archived containers are present, despite identical names.
         self.assertIn('id="container-1" data-container-state="empty"',html)
         self.assertIn(f'id="container-{ident}" data-container-state="empty"',html)
-        for archived in (1,ident):
-            legacy_form=re.search(r'action="/assign/'+str(archived)+r'".*?</form>',html).group(0)
-            self.assertIn('>Assign</button>',legacy_form)
-            self.assertIn(f'data-restock-link href="#restock-{archived}"',legacy_form)
-        self.assertIn(f'id="restock-{ident}"',html)
-        empty_form=re.search(r'action="/assign/'+str(empty)+r'".*?</form>',html).group(0)
-        self.assertIn('>Assign</button>',empty_form)
-        self.assertIn(f'data-restock-link href="#restock-{empty}"',empty_form)
-        stocked_form=re.search(r'action="/assign/'+str(stocked)+r'".*?</form>',html).group(0)
-        self.assertNotIn("data-restock-link",stocked_form)
+        for item in (1,ident,empty):
+            form=re.search(r'action="/restock/'+str(item)+r'".*?</form>',html,re.S).group(0)
+            self.assertIn('name="tag"',form)
+            self.assertIn('<option value="jar01">',form)
+            self.assertIn('<option value="jar02">',form)
+        self.assertNotIn('action="/assign/',html)
+        self.assertNotIn("Assign NFC tags",html)
+        settings=self.client.get("/?tab=settings",headers=self.headers).text
+        self.assertIn(f'action="/assign/{stocked}"',settings)
         self.assertNotIn("Archived containers",html)
         self.assertNotIn('action="/archive/',html)
         # No migration changes the historical records or their values.
@@ -734,5 +733,79 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(summary["total_orders"],2)
         self.assertEqual(summary["flower"],150)
         self.assertEqual(summary["remaining"],9.5)
+
+    def test_tag_reset_retains_pool_stock_history_and_totals(self):
+        self.assertEqual(self.post("/add",name="Empty jar",tag="jar02",price="60").status_code,302)
+        empty=self.read("SELECT id FROM products WHERE tag='jar02'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{empty}",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Archived jar",tag="jar10",price="70").status_code,302)
+        archived=self.read("SELECT id FROM products WHERE tag='jar10'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{archived}",grams="0").status_code,302)
+        self.assertEqual(self.post(f"/archive/{archived}").status_code,302)
+        with self.module.db() as c:
+            before=self.module.summarize(self.module.dataset(c))
+            original_scans=[dict(e) for e in c.execute("SELECT * FROM events WHERE delta=-1")]
+        settings=self.client.get("/?tab=settings",headers=self.headers).text
+        self.assertIn("Clear all NFC assignments",settings)
+        self.assertEqual(self.post("/tags/reset").status_code,400)
+        self.assertEqual(self.client.post("/tags/reset",data={"confirm":"yes"},headers=self.headers).status_code,403)
+        self.assertEqual(self.post("/tags/reset",confirm="yes").status_code,302)
+        self.assertFalse(self.read("SELECT id FROM products WHERE archived=0 AND tag IS NOT NULL"))
+        self.assertEqual(self.scan("jar01").status_code,404)
+        self.assertEqual(self.read("SELECT original_tag FROM products WHERE id=1")[0]["original_tag"],"jar01")
+        with self.module.db() as c:
+            after=self.module.summarize(self.module.dataset(c))
+            pool=self.module.tag_pool(c)
+        for key in ("remaining","value","flower","lifetime_purchase_total","lifetime_usage","total_orders","all_use","all_cost","cycle_use","cycle_cost","ledger_value","reconciliation"):
+            self.assertEqual(before[key],after[key],key)
+        self.assertEqual(original_scans,self.read("SELECT * FROM events WHERE delta=-1"))
+        self.assertEqual([t["tag"] for t in pool],["jar01","jar02","jar10"])
+        self.assertTrue(all(not t["owner"] for t in pool))
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn('<option value="jar01">',html)
+        self.assertIn('<option value="jar02">',html)
+        self.assertIn('<option value="jar10">',html)
+        self.assertNotIn('<option value="jar02" selected>',html)
+        self.assertNotIn("Assign NFC tags",html)
+        self.assertEqual(self.post("/tags/reset",confirm="yes").status_code,302)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='tag_released'")),2)
+        # Set up a jar still in stock without making a purchase.
+        self.assertEqual(self.post("/assign/1",tag="jar01",return_to="settings").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.post(f"/restock/{empty}",price="75",tag="jar01").status_code,409)
+        self.assertEqual(self.post(f"/restock/{empty}",price="75",tag="jar10").status_code,302)
+        self.assertEqual(self.scan("jar10").json["remaining"],9.5)
+        # Restart/migrate must not clear the newly assigned tags.
+        self.module.migrate()
+        self.assertEqual(self.read("SELECT tag FROM products WHERE id=1")[0]["tag"],"jar01")
+        self.assertEqual(self.read("SELECT tag FROM products WHERE restocked_from=?",(empty,))[0]["tag"],"jar10")
+
+    def test_reassign_empty_tag_from_dropdown_without_affecting_purchases(self):
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Another jar",new_tag="jar02",price="60").status_code,302)
+        other=self.read("SELECT id FROM products WHERE tag='jar02'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{other}",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Stocked jar",tag="jar03",price="70").status_code,302)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn('<option value="jar01" selected>',html)
+        self.assertIn('<option value="jar02">jar02 — reusable',html)
+        self.assertNotIn('<option value="jar03">',html)
+        self.assertEqual(self.post("/restock/1",price="75",tag="jar02",new_tag="jar04").status_code,400)
+        self.assertEqual(self.post("/restock/1",price="75",tag="jar03").status_code,409)
+        self.assertEqual(self.post("/restock/1",price="75",tag="jar02").status_code,302)
+        previous=self.read("SELECT * FROM products WHERE id=?",(other,))[0]
+        self.assertEqual((previous["remaining"],previous["tag"],previous["original_tag"],previous["price"]),(0,None,"jar02",60))
+        self.assertEqual(self.read("SELECT tag FROM products WHERE restocked_from=1")[0]["tag"],"jar02")
+        self.assertEqual(self.scan("jar02").json["remaining"],9.5)
+        self.assertEqual(self.scan("jar01").status_code,404)
+        # The original source tag stays known and is available on the next real purchase.
+        self.assertEqual(self.post(f"/restock/{other}",price="65",tag="jar01").status_code,302)
+        self.assertEqual(self.scan("jar01").json["remaining"],9.5)
+        with self.module.db() as c:
+            stats=self.module.summarize(self.module.dataset(c))
+        self.assertEqual(stats["total_orders"],5)
+        self.assertEqual(stats["flower"],350)
+        self.assertEqual(stats["remaining"],29)
+        self.assertEqual(self.read("SELECT * FROM events WHERE product=? AND kind='tag_released'",(other,))[0]["tag_snapshot"],"jar02")
 
 if __name__=="__main__": unittest.main()

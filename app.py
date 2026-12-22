@@ -177,7 +177,7 @@ def record(c, p, kind, delta, before, after, cost=None, reverses=None, detail=""
     return c.execute("""INSERT INTO events(product,delta,kind,cost,before_units,after_units,product_name,
         tag_snapshot,price_snapshot,manufacturer_snapshot,thc_snapshot,cbd_snapshot,batch_snapshot,
         reverses,start_snapshot,cycle_snapshot,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (p["id"],delta,kind,cost,before,after,p["name"],p["original_tag"] or p["tag"],p["price"],
+        (p["id"],delta,kind,cost,before,after,p["name"],(p["original_tag"] if p["archived"] else p["tag"]),p["price"],
          p["manufacturer"],p["thc"],p["cbd"],p["batch"],reverses,p["start_units"],p["cycle_id"],detail)).lastrowid
 
 def product_fields(c):
@@ -193,14 +193,55 @@ def product_fields(c):
                 batch=clean("batch"),rating=rating,notes=clean("notes",2000),price=money("price")/100,
                 purchased=form_date("purchased",True),cycle_id=cycle)
 
+def selected_tag(required=False):
+    tag=clean("tag",120)
+    new_tag=clean("new_tag",120)
+    if tag and new_tag: abort(400,"Choose a saved NFC tag or enter a new one, not both")
+    tag=new_tag or tag
+    if required and not tag: abort(400,"Choose or enter an NFC tag")
+    if tag.startswith("archived:"): abort(400,"Reserved tag prefix")
+    return tag or None
+
+def tag_pool(c):
+    """Known names survive unassignment, archiving and cancellation via ledger snapshots."""
+    names=set()
+    for row in c.execute("SELECT tag AS name FROM products UNION SELECT original_tag FROM products UNION SELECT tag_snapshot FROM events"):
+        tag=row["name"]
+        if tag and not tag.startswith("archived:"): names.add(tag)
+    owners={p["tag"]:dict(p) for p in c.execute("SELECT id,name,tag,remaining FROM products WHERE archived=0 AND cancelled=0 AND tag IS NOT NULL")}
+    def natural(tag):
+        return [int(v) if v.isdecimal() else v.casefold() for v in re.split(r"(\d+)",tag)]
+    return [dict(tag=tag,owner=owners.get(tag)) for tag in sorted(names,key=lambda tag:(natural(tag),tag))]
+
+def release_tag(c,p,detail):
+    if not p["tag"] or p["archived"]: return
+    record(c,p,"tag_released",0,p["remaining"],p["remaining"],detail=detail)
+    c.execute("UPDATE products SET original_tag=COALESCE(NULLIF(original_tag,''),tag),tag=NULL WHERE id=?",(p["id"],))
+
+def reuse_empty_tag(c,tag,source_id=None):
+    if not tag: return
+    row=c.execute("SELECT * FROM products WHERE tag=? AND archived=0 AND cancelled=0",(tag,)).fetchone()
+    if not row or row["id"]==source_id: return
+    if row["remaining"]!=0: abort(409,"That NFC tag belongs to a container with stock. Choose an available tag.")
+    release_tag(c,dict(row),"NFC tag moved from an empty container to a new purchase")
+
+@app.post("/tags/reset")
+def reset_tags():
+    if request.form.get("confirm")!="yes": abort(400,"Confirm that you want to clear every live NFC assignment")
+    with db(True) as c:
+        rows=c.execute("SELECT * FROM products WHERE archived=0 AND cancelled=0 AND tag IS NOT NULL").fetchall()
+        for row in rows: release_tag(c,dict(row),"NFC assignments reset; tag name kept for reuse")
+    flash(f"Cleared {len(rows)} NFC assignments. Known tags, weights and purchase history are unchanged.")
+    return redirect(url_for("home",tab="settings",_anchor="tag-setup"))
+
 @app.post("/add")
 def add():
-    tag=clean("tag",120) or None
-    if tag and tag.startswith("archived:"): abort(400, "Reserved tag prefix")
+    tag=selected_tag()
     starting=20 # All new containers are 10g, in half-gram units.
     try:
         with db(True) as c:
             fields=product_fields(c)
+            reuse_empty_tag(c,tag)
             fields.update(tag=tag,original_tag=tag,remaining=starting,start_units=starting)
             if not fields["purchased"]: fields["purchased"]=local_today().isoformat()
             ident=c.execute("INSERT INTO products("+",".join(fields)+") VALUES("+",".join("?" for _ in fields)+")",tuple(fields.values())).lastrowid
@@ -212,8 +253,7 @@ def add():
 
 @app.post("/assign/<int:ident>")
 def assign_tag(ident):
-    tag=clean("tag",120,True)
-    if tag.startswith("archived:"): abort(400,"Reserved tag prefix")
+    tag=selected_tag(required=True)
     try:
         with db(True) as c:
             p=get_product(c,ident,False)
@@ -225,12 +265,14 @@ def assign_tag(ident):
             elif p["tag"]:
                 abort(409,"This container already has a tag")
             was_archived=p["archived"]
+            if request.form.get("return_to")=="settings" and p["remaining"]>0:
+                reuse_empty_tag(c,tag,ident)
             c.execute("UPDATE products SET tag=?,original_tag=?,archived=0 WHERE id=?",(tag,tag,ident))
             p=get_product(c,ident)
             record(c,p,"tag_assigned",0,p["remaining"],p["remaining"],detail="Previously archived empty container restored and NFC tag assigned; balance unchanged" if was_archived else "NFC tag assigned; balance unchanged")
     except sqlite3.IntegrityError: abort(409,"Tag already assigned to another container")
     flash(f"Tag {tag} assigned.")
-    return redirect(url_for("home",tab="inventory"))
+    return redirect(url_for("home",tab="settings",_anchor="tag-setup") if request.form.get("return_to")=="settings" else url_for("home",tab="inventory"))
 
 def import_number(value,field,optional=False):
     if value is None or value=="": 
@@ -615,8 +657,7 @@ def archive(ident):
 
 @app.post("/restock/<int:ident>")
 def restock(ident):
-    tag=clean("tag",120) or None
-    if tag and tag.startswith("archived:"): abort(400,"Reserved tag prefix")
+    tag=selected_tag()
     if not clean("price",30): abort(400,"Enter the actual price paid for the new 10g container")
     price=money("price")/100
     purchased=form_date("purchased",True) or local_today().isoformat()
@@ -630,8 +671,7 @@ def restock(ident):
                 flash("This container was already restocked; no duplicate purchase was made.")
             else:
                 if old["remaining"]!=0: abort(409,"Only an empty or archived container can be restocked")
-                if tag and c.execute("SELECT 1 FROM products WHERE tag=? AND id<>?",(tag,ident)).fetchone():
-                    abort(409,"That NFC tag is already in use. Leave it blank or choose another.")
+                reuse_empty_tag(c,tag,ident)
                 archive_empty(c,old)
                 fields={k:old[k] for k in ("name","manufacturer","thc","cbd","rating","notes")}
                 fields.update(tag=tag,original_tag=tag,remaining=20,start_units=20,price=price,
@@ -761,7 +801,7 @@ def annotate_order_counts(products):
         for p in group:
             p.update(times_ordered=opening+new,opening_orders=opening,orders_since_reference=new,
                 restocked_to=children.get(p["id"]))
-            tag=p["original_tag"] or (p["tag"] if not p["archived"] else "") or ""
+            tag=(p["tag"] if not p["archived"] else "") or ""
             p["restock_tag"]=tag if tag and used_tags.get(tag,p["id"])==p["id"] else ""
     return products
 
@@ -1123,6 +1163,7 @@ def home():
         schedule=schedule_start(c)
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
         revision=live_revision(c)
+        tags=tag_pool(c) if tab in ("inventory","settings") else []
     products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None,schedule,purchase_history[0] if purchase_history else None)
     clock=live_clock(s,revision)
     s.update(live_values(clock,clock["now_ms"]))
@@ -1153,7 +1194,7 @@ def home():
     source_product=next((p for p in products if p["id"]==template_id),None)
     new_defaults={k:source_product[k] for k in ("name","manufacturer","thc","cbd","batch","rating","price")} if source_product else {}
     if new_defaults: new_defaults.update(batch="",purchased=s["today"],notes="")
-    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=container_tiles(products),new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
+    return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=container_tiles(products),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
