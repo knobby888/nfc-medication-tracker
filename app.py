@@ -563,7 +563,6 @@ def historical_purchases_confirm():
 def purchase_date(ident):
     with db(request.method=="POST") as c:
         p=get_product(c,ident,False)
-        if p["import_opening"]: abort(409,"Spreadsheet opening stock is not a registered purchase")
         if request.method=="GET":
             return render_template("purchase_date.html",p=p,today=local_today().isoformat(),csrf=CSRF)
         if "purchased" not in request.form: abort(400,"Supply the purchase date or explicitly leave it blank")
@@ -584,7 +583,7 @@ def edit(ident):
         p=get_product(c,ident,False)
         changed=", ".join(k for k in fields if old[k]!=p[k])
         if changed: record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Edited: "+changed)
-    flash("Container details saved.")
+    flash("Container details saved. Dated purchase reports recalculated." if old["purchased"]!=p["purchased"] else "Container details saved.")
     if p["remaining"]>0 and not p["archived"]:
         return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
     return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
@@ -758,6 +757,17 @@ def set_cycle_schedule():
     flash("Automatic 28-day prescription schedule saved.")
     return redirect(url_for("home",tab="cycles"))
 
+def purchase_source(p):
+    return "Spreadsheet (dated)" if p["import_opening"] else "Registered purchase"
+
+def report_purchases(products):
+    """Registered purchases plus spreadsheet rows explicitly given a purchase date.
+
+    Dating an opening row assigns its cost to a historical period but does not
+    create a new purchase/order or increase the independent lifetime baseline.
+    """
+    return [p for p in products if not p["import_opening"] or p["purchased"]]
+
 def scheduled_cycles(anchor,today,daily,purchases,manual_cycles,expenses=()):
     """Virtual delivery-to-delivery reporting windows, with the prescription day preceding delivery."""
     if not anchor: return []
@@ -776,7 +786,7 @@ def scheduled_cycles(anchor,today,daily,purchases,manual_cycles,expenses=()):
             d=date.fromisoformat(p["purchased"])
             if start<=d<=today:
                 n=(d-start).days//28
-                purchase_by_index[n].append(dict(id=p["id"],date=p["purchased"],name=p["name"],grams=p["start_units"]/2,price=p["price"]))
+                purchase_by_index[n].append(dict(id=p["id"],date=p["purchased"],name=p["name"],grams=p["start_units"]/2,price=p["price"],source=purchase_source(p),import_opening=bool(p["import_opening"])))
     expenses_by_index=defaultdict(list)
     for x in expenses:
         d=date.fromisoformat(x["date"])
@@ -914,6 +924,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     today=local_today(); iso=today.isoformat()
     active=[p for p in products if not p["archived"]]
     purchases=[p for p in products if not p["import_opening"]]
+    dated_report_purchases=report_purchases(products)
     remaining=sum(p["remaining"]/2 for p in active)
     value=sum(p["price"]*p["remaining"]/p["start_units"] for p in active)
     daily=defaultdict(lambda:[0,0.0])
@@ -930,7 +941,9 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         ppg=p["price"]*2/p["start_units"]
         item["price_min"]=ppg if item["price_min"] is None else min(item["price_min"],ppg)
         item["price_max"]=ppg if item["price_max"] is None else max(item["price_max"],ppg)
-        if p["import_opening"]: continue
+        # Spreadsheet references are eligible once explicitly dated, through today.
+        # Undated references are never inferred to be new purchases.
+        if p["import_opening"] and (not p["purchased"] or p["purchased"]>iso): continue
         if p["purchased"]:
             m=monthly[p["purchased"][:7]]; m["purchase"]+=p["price"]; m["purchased_g"]+=p["start_units"]/2
         else: unknown_purchases+=p["price"]
@@ -964,7 +977,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         u,cost=window(x["start"],x["end"])
         attached=[p for p in purchases if p["cycle_id"]==x["id"]]
         cycle_reports.append(dict(**x,used=u,usage_cost=cost,ordered=sum(p["start_units"]/2 for p in attached),purchase_cost=sum(p["price"] for p in attached)))
-    schedule_reports=scheduled_cycles(schedule,today,daily,purchases,cycles,expenses)
+    schedule_reports=scheduled_cycles(schedule,today,daily,dated_report_purchases,cycles,expenses)
     next_cycle_start=None
     if schedule:
         cycle=next((x for x in schedule_reports if x["status"]=="Current"),None)
@@ -986,7 +999,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     historical_purchase_total=Decimal(purchase_baseline["total_pence"])/100 if purchase_baseline else Decimal(0)
     new_purchase_total=sum((Decimal(str(p["price"])).quantize(Decimal(".01"),rounding=ROUND_HALF_UP) for p in purchases if p["id"]>purchase_cutoff),Decimal(0))
     lifetime_purchase_total=historical_purchase_total+new_purchase_total
-    dates=[p["purchased"] for p in purchases if p["purchased"] and p["purchased"]<=iso]
+    dates=[p["purchased"] for p in dated_report_purchases if p["purchased"] and p["purchased"]<=iso]
     months_active=None
     if dates:
         oldest=date.fromisoformat(min(dates)); months_active=(today.year-oldest.year)*12+today.month-oldest.month+1
@@ -1072,8 +1085,8 @@ def exports(data, history=(), schedule=None, purchase_history=()):
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
           grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]) if not p["import_opening"] else None,cash(p["price"]),cash(p["price"]*2/p["start_units"]),
           cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]) if not p["import_opening"] else None,cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"],p["times_ordered"],p["restocked_from"]) for p in products))
-    result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes","Restocked from container ID"],
-        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"],p["restocked_from"]) for p in products if not p["import_opening"]))
+    result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes","Restocked from container ID","Purchase source"],
+        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"],p["restocked_from"],purchase_source(p)) for p in report_purchases(products)))
     result["workbook_reference.csv"]=csv_bytes(["Container ID","Product","Source row","Order QTY","Price GBP","Original remaining grams","Original cost GBP","Tried","Second cost GBP","Good","Opening valuation basis"],((p["id"],p["name"],p["ref"]["row"],p["ref"]["order_qty"],p["ref"]["current_price"],p["ref"]["raw_remaining"],p["ref"]["original_cost"],p["ref"]["tried"],p["ref"]["repeat_cost"],p["ref"]["good"],p["ref"]["valuation_basis"]) for p in products if p["ref"]))
     result["prescriptions.csv"]=csv_bytes(["Cycle ID","Start","End (inclusive)","Next delivery","Allowance grams","Container purchases assigned grams","Recorded cycle usage grams","Purchase value GBP","Recorded usage value GBP","Notes"],
         ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
@@ -1085,7 +1098,8 @@ def exports(data, history=(), schedule=None, purchase_history=()):
         current_lines += [(c["start"],c["end"],p["date"],"Medication purchase",p["id"],p["name"],"Flower",p["grams"],cash(p["price"])) for p in c["purchase_items"]]
         current_lines += [(c["start"],c["end"],x["date"],"Additional expense",x["id"],x["description"],x["category"],None,cash(x["pence"]/100)) for x in c["expense_items"]]
     result["current_cycle_spending.csv"]=csv_bytes(["Cycle start","Cycle end","Recorded date","Type","Record ID","Product or description","Category","Purchased grams","Amount GBP"],sorted(current_lines,key=lambda row:(row[2],row[3],row[4])))
-    result["current_cycle_purchases.csv"]=csv_bytes(["Cycle start","Cycle end","Purchase date","Container ID","Product","Purchased grams","Amount GBP"],((row[0],row[1],row[2],row[4],row[5],row[7],row[8]) for row in sorted(current_lines,key=lambda row:(row[2],row[4])) if row[3]=="Medication purchase"))
+    result["current_cycle_purchases.csv"]=csv_bytes(["Cycle start","Cycle end","Purchase date","Container ID","Product","Purchased grams","Amount GBP","Purchase source"],
+        ((c["start"],c["end"],p["date"],p["id"],p["name"],p["grams"],cash(p["price"]),p["source"]) for p in (c["purchase_items"] if c else [])))
     result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
     result["monthly_reports.csv"]=csv_bytes(["Month","Dated flower purchases grams","Dated flower purchase expenditure GBP","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)","Other expenses GBP","Total purchase plus expense GBP","Known period-end grams (current month to date)","Known period-end value GBP","Containers with known balance","Containers without known balance"],
         ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for k,x in s["monthly"].items()))

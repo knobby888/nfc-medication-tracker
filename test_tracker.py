@@ -1039,7 +1039,7 @@ class TrackerTests(unittest.TestCase):
         opening=add("Imported opening stock","70",delivery)
         mistaken=add("Cancelled entry","88",today)
         with self.module.db(True) as c:
-            c.execute("UPDATE products SET import_opening=1 WHERE id=?",(opening,))
+            c.execute("UPDATE products SET import_opening=1,purchased=NULL WHERE id=?",(opening,))
         self.assertEqual(self.post(f"/cancel-container/{mistaken}",confirm="yes").status_code,302)
         # Empty/archived genuine purchases must still count in expenditure.
         self.assertEqual(self.post(f"/correct/{first}",grams="0").status_code,302)
@@ -1167,6 +1167,92 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post('/kiosk/settings',action='disable').status_code,302)
         self.assertEqual(self.client.get('/kiosk/'+newkey).status_code,404)
         self.assertEqual(self.client.get('/kiosk',headers=self.headers).status_code,200)
+
+    def test_dating_imported_container_reports_purchase_without_new_order(self):
+        from decimal import Decimal
+        from openpyxl import Workbook
+        today=self.module.local_today()
+        delivery=today-timedelta(days=5)
+        anchor=(delivery-timedelta(days=29)).isoformat()
+        self.module.save_schedule_start(anchor)
+        workbook=Workbook(); sheet=workbook.active; sheet.title="Info"
+        sheet.append(["Item","order QTY","Price","QTY","origional cost","Tried","2nd cost","Good"])
+        sheet.append(["Imported example",10,72.50,6,72.50,4,70,"yes"])
+        sheet.append(["Undated example",10,90,3,90,2,70,"yes"])
+        buf=io.BytesIO(); workbook.save(buf); buf.seek(0)
+        preview=self.post("/import/workbook",workbook=(buf,"synthetic.xlsx"))
+        self.assertEqual(self.post("/import/confirm",token=self.preview_token(preview),selected=["0","1"]).status_code,302)
+        ident=self.read("SELECT id FROM products WHERE name='Imported example'")[0]["id"]
+        undated=self.read("SELECT id FROM products WHERE name='Undated example'")[0]["id"]
+        self.assertEqual(self.post(f"/assign/{ident}",tag="jar02",return_to="settings").status_code,302)
+        self.assertEqual(self.module.save_purchase_baseline(100000,"Synthetic opening value","after"),True)
+        def summary():
+            with self.module.db() as c:
+                history=self.module.historical_purchase_imports(c)
+                return self.module.summarize(self.module.dataset(c),schedule=anchor,purchase_baseline=history[0])
+        def csv_rows(name):
+            r=self.client.get("/csv/"+name)
+            self.assertEqual(r.status_code,200)
+            return list(csv.DictReader(io.StringIO(r.data.decode("utf-8-sig"))))
+        before=summary()
+        self.assertEqual(before["cycle"]["purchase_cost"],0)
+        self.assertEqual(before["lifetime_purchase_total"],Decimal("1000"))
+        self.assertEqual(self.read("SELECT import_opening,purchased,remaining FROM products WHERE id=?",(ident,))[0],
+                         {"import_opening":1,"purchased":None,"remaining":12})
+        # Same request sent by Edit details on a stocked imported container.
+        r=self.post(f"/edit/{ident}",name="Imported example",price="72.50",purchased=delivery.isoformat(),return_to="container")
+        self.assertEqual(r.status_code,302)
+        self.assertEqual(r.location,f"/?tab=container&ident={ident}")
+        after=summary()
+        self.assertEqual(after["cycle"]["purchase_cost"],72.5)
+        self.assertEqual(after["cycle"]["ordered"],10)
+        self.assertEqual([p["id"] for p in after["cycle"]["purchase_items"]],[ident])
+        self.assertTrue(after["cycle"]["purchase_items"][0]["import_opening"])
+        for field in ("remaining","value","lifetime_purchase_total","new_purchase_total","lifetime_usage","cycle_use","cycle_cost","total_orders","purchase_count","flower","ledger_value"):
+            self.assertEqual(before[field],after[field],field)
+        self.assertEqual(after["monthly"][delivery.strftime("%Y-%m")]["purchase"],72.5)
+        self.assertEqual(after["annual"][str(delivery.year)]["purchased_g"],10)
+        self.assertEqual(self.client.get("/kiosk/status").json["cycle_purchases"],72.5)
+        detail=self.client.get(r.location).text
+        self.assertIn("This cycle",detail)
+        self.assertIn(delivery.strftime("%d %b %Y"),detail)
+        finance=self.client.get("/?tab=finance").text
+        self.assertIn(f'data-purchase-id="{ident}"',finance)
+        self.assertIn("Dated spreadsheet purchase",finance)
+        self.assertNotIn(f'data-purchase-id="{undated}"',finance)
+        self.assertIn("£72.50",self.client.get("/?tab=overview").text)
+        purchase_rows=csv_rows("current_cycle_purchases.csv")
+        self.assertEqual(len(purchase_rows),1)
+        self.assertEqual((purchase_rows[0]["Purchased grams"],purchase_rows[0]["Amount GBP"],purchase_rows[0]["Purchase source"]),("10.0","72.50","Spreadsheet (dated)"))
+        self.assertEqual(next(row["Purchase source"] for row in csv_rows("purchases.csv") if row["Container ID"]==str(ident)),"Spreadsheet (dated)")
+        self.assertEqual(csv_rows("current_cycle_spending.csv")[0]["Amount GBP"],"72.50")
+        self.assertEqual(self.read("SELECT COUNT(*) AS n FROM events WHERE product=? AND kind='registered'",(ident,))[0]["n"],0)
+        self.assertEqual(self.read("SELECT import_opening,tag,remaining FROM products WHERE id=?",(ident,))[0],{"import_opening":1,"tag":"jar02","remaining":12})
+        # Changing a date moves the very same purchase between cycles, never creates a duplicate.
+        self.assertEqual(self.client.get(f"/purchase-date/{ident}").status_code,200)
+        prior=delivery-timedelta(days=1)
+        self.assertEqual(self.post(f"/purchase-date/{ident}",purchased=prior.isoformat()).status_code,302)
+        moved=summary()
+        self.assertEqual(moved["cycle"]["purchase_cost"],0)
+        self.assertEqual([cycle["purchase_cost"] for cycle in moved["recorded_cycles"]],[72.5,0])
+        self.assertEqual(self.post(f"/purchase-date/{ident}",purchased="").status_code,302)
+        self.assertEqual(summary()["cycle"]["purchase_cost"],0)
+        self.assertFalse(any(row["Container ID"]==str(ident) for row in csv_rows("purchases.csv")))
+        self.assertEqual(self.post(f"/purchase-date/{ident}",purchased=(today+timedelta(days=1)).isoformat()).status_code,400)
+        for _ in range(2):
+            self.assertEqual(self.post(f"/purchase-date/{ident}",purchased=delivery.isoformat()).status_code,302)
+        self.assertEqual(summary()["cycle"]["purchase_cost"],72.5)
+        self.assertEqual(len(csv_rows("current_cycle_purchases.csv")),1)
+        self.assertEqual(summary()["total_orders"],before["total_orders"])
+        # A genuine later restock remains a separate purchase and only then increments lifetime/order count.
+        self.post(f"/correct/{ident}",grams="0")
+        self.assertEqual(self.post(f"/restock/{ident}",price="80",tag="jar02",purchased=today.isoformat()).status_code,302)
+        replenished=summary()
+        self.assertEqual(replenished["cycle"]["purchase_cost"],152.5)
+        self.assertEqual(replenished["cycle"]["ordered"],20)
+        self.assertEqual(replenished["lifetime_purchase_total"],Decimal("1080"))
+        self.assertEqual(replenished["total_orders"],before["total_orders"]+1)
+        self.assertEqual(len(csv_rows("current_cycle_purchases.csv")),2)
 
     def test_correct_purchase_date_recalculates_cycle_only(self):
         today=self.module.local_today()
