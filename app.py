@@ -1245,8 +1245,8 @@ def kiosk_snapshot(summary_only):
         today_use=s["today_use"],cycle_use=s["cycle_use"] if cycle else None,summary_only=summary_only)
     if not summary_only:
         result.update(stock_value=s["value"],daily_cost=v["daily_cost"],cycle_purchases=cycle["purchase_cost"] if cycle else None,
-            jars=[dict(name=p["name"],remaining=p["remaining"]/2,capacity=p["start_units"]/2) for p in stocked[:6]],
-            more_jars=max(0,len(stocked)-6))
+            jars=[dict(name=p["name"],remaining=p["remaining"]/2,capacity=p["start_units"]/2) for p in stocked],
+            more_jars=0)
     return result
 
 @app.get("/kiosk")

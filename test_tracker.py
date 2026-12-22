@@ -967,6 +967,41 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn("Cycle total spend",hero)
         self.assertNotIn("£219.75",hero)
 
+    def test_kiosk_shows_every_stocked_jar_including_more_than_six(self):
+        for i in range(12):
+            self.assertEqual(self.post("/add",name=f"Test flower {i:02}",price="60",tag=f"test{i:02}").status_code,302)
+        empty=self.read("SELECT id FROM products WHERE name='Test flower 00'")[0]["id"]
+        archived=self.read("SELECT id FROM products WHERE name='Test flower 01'")[0]["id"]
+        cancelled=self.read("SELECT id FROM products WHERE name='Test flower 02'")[0]["id"]
+        self.post(f"/correct/{empty}",grams="0")
+        self.post(f"/correct/{archived}",grams="0")
+        self.post(f"/archive/{archived}")
+        self.post(f"/cancel-container/{cancelled}",confirm="yes")
+        low=self.read("SELECT id FROM products WHERE name='Test flower 03'")[0]["id"]
+        self.post(f"/correct/{low}",grams="0.5")
+        expected={"Legacy flower",*(f"Test flower {i:02}" for i in range(3,12))}
+        status=self.client.get("/kiosk/status").json
+        self.assertEqual(status["stock_count"],10)
+        self.assertEqual(len(status["jars"]),10)
+        self.assertEqual({j["name"] for j in status["jars"]},expected)
+        self.assertEqual(status["more_jars"],0)
+        self.assertEqual(status["jars"][0]["remaining"],0.5)
+        self.assertEqual(sum(j["remaining"] for j in status["jars"]),status["remaining"])
+        self.assertTrue(all(set(j)=={"name","remaining","capacity"} for j in status["jars"]))
+        html=self.client.get("/kiosk").text
+        self.assertEqual(html.count('class="jar-row'),10)
+        self.assertIn('class="jar-row low"',html)
+        self.assertLess(html.index('id="jar-list"'),html.index('id="delivery-days"'))
+        self.assertNotIn("additional stocked jars",html)
+        for name in expected: self.assertIn(name,html)
+        self.assertEqual(self.scan("test03").json["remaining"],0)
+        fresh=self.client.get("/kiosk/status").json
+        self.assertEqual(fresh["stock_count"],9)
+        self.assertNotIn("Test flower 03",{j["name"] for j in fresh["jars"]})
+        self.assertEqual(self.post(f"/restock/{low}",price="62",tag="test03").status_code,302)
+        self.assertEqual(self.client.get("/kiosk/status").json["stock_count"],10)
+        self.assertNotIn("jars",self.client.get("/kiosk/status?summary=1").json)
+
     def test_kiosk_private_read_only_link_and_summary(self):
         from datetime import timedelta
         self.module.save_schedule_start((self.module.local_today()-timedelta(days=3)).isoformat())

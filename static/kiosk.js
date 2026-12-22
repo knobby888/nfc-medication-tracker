@@ -34,18 +34,16 @@
     text("cycle-day",data.cycle_day==null?"No cycle":"Day "+data.cycle_day+" of 28");
     const progress=el("cycle-progress");if(progress)progress.value=data.cycle_day||0;
     const list=el("jar-list");if(list&&Array.isArray(data.jars)){
-      text("jar-total",data.stock_count+" jar"+(data.stock_count===1?"":"s"));
       // The names are text nodes, not interpolated HTML.
       const nodes=data.jars.map(jar=>{
         const row=document.createElement("div");row.className="jar-row"+(jar.remaining<=2?" low":"");
         const name=document.createElement("div");name.className="jar-name";name.textContent=jar.name;name.title=jar.name;
         const bar=document.createElement("progress");bar.max=jar.capacity;bar.value=jar.remaining;bar.setAttribute("aria-label",jar.name+" remaining stock");
         const weight=document.createElement("strong");weight.className="jar-weight";weight.textContent=gram(jar.remaining);
-        row.append(name,bar,weight);return row;
+        row.append(name,weight,bar);return row;
       });
       if(!nodes.length){const p=document.createElement("p");p.className="no-jars";p.textContent="No stocked containers";nodes.push(p);}
       list.replaceChildren(...nodes);
-      const more=el("more-jars");if(more){more.hidden=!data.more_jars;text("more-jars",data.more_jars+" additional stocked jars");}
     }
     tick();
   }

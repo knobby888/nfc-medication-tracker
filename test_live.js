@@ -127,3 +127,26 @@ console.log("Live clock and fractional forecast tests passed.");
   assert.equal(nodes["status-dot"].dataset.stale,"true");
   console.log("Kiosk live refresh, countdown and revoked-link tests passed.");
 })().catch(e=>{console.error(e);process.exitCode=1;});
+
+// Full kiosk must render every stocked jar, and update the grid after a scan.
+(async()=>{
+  const vm=require("node:vm"),fs=require("node:fs"),path=require("node:path");
+  const jars=Array.from({length:15},(_,i)=>({name:"Synthetic flower "+i,remaining:i===0?.5:10,capacity:10}));
+  const initial={now_ms:Date.parse("2026-12-22T12:00:00Z"),target_ms:null,remaining:140.5,stock_count:15,cycle_day:null,today_use:0,cycle_use:null,jars,summary_only:false};
+  const node=()=>({textContent:"",dataset:{},children:[],append(...children){this.children.push(...children)},setAttribute(){},replaceChildren(...children){this.children=children}});
+  const nodes=Object.fromEntries(["jar-list","stock-count","remaining","local-time","local-date","connection-status","status-dot"].map(id=>[id,node()]));
+  nodes["kiosk-boot"]={textContent:JSON.stringify(initial),dataset:{statusUrl:"/kiosk/status"}};
+  const intervals=new Map();let calls=0;
+  const document={hidden:false,getElementById:id=>nodes[id]||null,querySelectorAll:()=>[],addEventListener(){},createElement:()=>node()};
+  const ctx={document,performance:{now:()=>0},setInterval:(fn,delay)=>intervals.set(delay,fn),fetch:async()=>({ok:true,json:async()=>++calls===1?initial:{...initial,jars:jars.slice(1),stock_count:14,remaining:140}})};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"static","kiosk.js"),"utf8"),ctx);
+  await new Promise(setImmediate);
+  assert.equal(nodes["jar-list"].children.length,15);
+  assert.equal(nodes["jar-list"].children[0].className,"jar-row low");
+  assert.equal(nodes["jar-list"].children[14].children[0].textContent,"Synthetic flower 14");
+  await intervals.get(5000)();
+  assert.equal(nodes["jar-list"].children.length,14);
+  assert.equal(nodes["stock-count"].textContent,"14 stocked containers");
+  assert.equal(nodes["remaining"].textContent,"140g");
+  console.log("Complete kiosk jar grid and live deletion tests passed.");
+})().catch(e=>{console.error(e);process.exitCode=1;});

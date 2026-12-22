@@ -136,6 +136,8 @@ The Overview inventory hero includes six compact live tiles for remaining stock 
 
 ### Wall-mounted iPad kiosk
 
+The full kiosk prioritises every stocked container, with no six-jar limit. The portrait layout puts names, exact remaining weights and progress bars in a compact responsive grid above the delivery countdown and financial figures. Low stock (2g or less) is highlighted; long lists remain scrollable. Empty or archived jars are not shown, and the summary-only option still omits container details.
+
 Open **NFC & backups → iPad kiosk display**. Preview the password-free `/kiosk` page, or choose Create kiosk link and copy the URL into a supported webpage screensaver or browser on a trusted local network. Existing kiosk links use a separately generated random key, not the scan key; disabling or regenerating the link revokes that particular URL. The kiosk layout itself is read-only, but the main dashboard and the ordinary `/kiosk` URL are open to anyone who can reach the service. Never share the link outside the trusted network. Existing HTTP connections are local and not encrypted. No third-party services or assets are used. The optional summary-only URL hides product names and prices on screen; it is a display preference, not a separate permission boundary. The display automatically refreshes every five seconds, uses a UK clock and delivery countdown, and indicates lost connectivity; the hosting iPad/browser controls whether it stays awake. It doesn't control HomeKit or change iPadOS screensaver behavior.
 
 ### Correcting an incorrectly dated purchase
