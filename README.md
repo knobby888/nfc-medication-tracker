@@ -73,7 +73,7 @@ On the Containers page, choose **Import your Excel stock list**, upload your .xl
 
 Imports are idempotent by product name (case-insensitive). Existing containers retain their balance, price and assigned tag. Imported opening balances do not create fictional purchase or usage records; original sheet figures are kept as workbook references and exported in `data/csv/workbook_reference.csv`. Empty historical entries remain at zero. Use "New 10g container" to register an actual newly received purchase without changing an historical record.
 
-Choose a saved tag or enter a new tag at registration or restock. To assign an unlinked stocked jar without creating a purchase, use **NFC & backups → NFC tag setup**. It must match your iPhone Shortcut's JSON tag value. The app rejects duplicate active tag names and does not deduct stock when you assign one. The existing scan API is unchanged. You can also manually register a container without a tag and assign it later. The workbook is parsed on the Pi, not sent to third-party services; only selected data is saved in the local database. Never commit the workbook or exports to GitHub.
+Choose a saved tag or enter a new tag at registration or restock. To assign an unlinked stocked jar without creating a purchase, use **NFC & backups → NFC tag setup**. It must match your iPhone Shortcut's JSON tag value. The app rejects duplicate active tag names and does not deduct stock when you assign one. The original scan API is unchanged; the optional display mode is described below. You can also manually register a container without a tag and assign it later. The workbook is parsed on the Pi, not sent to third-party services; only selected data is saved in the local database. Never commit the workbook or exports to GitHub.
 
 ## Import historical lifetime usage
 
@@ -135,6 +135,12 @@ On Finances, click **This cycle medication purchases** to jump to the individual
 Current finance tiles and charts focus on medication purchases and usage value. The additional expense entry form and duplicate combined-spending tile have been removed. Previously recorded non-medication expenses remain in historical records and the existing CSV files, including `current_cycle_spending.csv`, without changing medication purchase totals.
 
 The Overview inventory hero includes six compact live tiles for remaining stock value, cycle medication purchases, daily recorded cost, cycle usage value, recorded today, and used this cycle. The purchase tile links directly to the medication purchase breakdown.
+
+### Green phone confirmation after scanning an NFC tag
+
+Open **NFC & backups → iPhone NFC setup** to copy the display URL. In each existing NFC automation, change only the Get Contents of URL address from `http://PI-IP:8088/scan` to `http://PI-IP:8088/scan?display=1`; keep POST, X-Scan-Key and the JSON tag value unchanged. Immediately after that action add **Open URLs** (use the output of Get Contents of URL). Remove the old Get Dictionary Value / Speak Text actions if present, since display mode returns a plain-text URL rather than JSON. Run the automation immediately and use an unlocked phone when opening the browser.
+
+A recorded scan opens a green receipt with the exact product name, 0.5g deduction, remaining grams and value at the time of the scan, cost and timestamp. Duplicate, empty, invalid or unknown-tag scans open an amber warning instead. The POST still requires the NFC scan key; the receipt URL is signed, expires after ten minutes, contains no scan key or product names, and never records a deduction when opened or refreshed. If the receipt has expired, check Transactions before scanning again. No browser page can appear on the phone without the Shortcut's Open URLs action. The existing `POST /scan` JSON response and status codes are unchanged unless `display=1` is requested.
 
 ### Wall-mounted iPad kiosk
 

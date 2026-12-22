@@ -61,6 +61,86 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post("/use/1",return_to="overview").status_code,302)
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
 
+    def test_phone_scan_receipt_uses_committed_snapshot_and_is_read_only(self):
+        from urllib.parse import urlsplit
+        url="/scan?display=1"
+        self.assertEqual(self.client.post(url,json={"tag":"jar01"}).status_code,403)
+        self.assertEqual(self.client.get(url).status_code,405)
+        response=self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders,base_url="http://192.168.0.98:8088")
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.mimetype,"text/plain")
+        link=response.text
+        self.assertTrue(link.startswith("http://192.168.0.98:8088/scan/confirmation/"))
+        self.assertNotIn("scan-test",link)
+        path=urlsplit(link).path
+        payload=self.module.scan_receipt_serializer().loads(path.rsplit("/",1)[1])
+        self.assertEqual(set(payload),{"result","event"})
+        self.assertEqual(payload["result"],"recorded")
+        event_id=payload["event"]
+        # The receipt is based on the exact committed event and does not mutate stock.
+        for _ in range(3):
+            page=self.client.get(path)
+            self.assertEqual(page.status_code,200)
+            self.assertIn('class="confirmed"',page.text)
+            for value in ("Scan recorded","Legacy flower","−0.5g","9g","£4.00","£72.00","jar01"):
+                self.assertIn(value,page.text)
+            self.assertIn("no-store",page.headers["Cache-Control"])
+            self.assertIn("frame-ancestors 'none'",page.headers["Content-Security-Policy"])
+            self.assertNotIn("scan-test",page.text)
+            self.assertNotIn(self.module.CSRF,page.text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+        # Repeated NFC taps must give an amber page, not another green success.
+        duplicate=self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders)
+        self.assertEqual(duplicate.status_code,200)
+        warning=self.client.get(duplicate.text)
+        self.assertIn('class="not-recorded"',warning.text)
+        self.assertIn("Duplicate ignored",warning.text)
+        self.assertIn("No additional stock was deducted.",warning.text)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+        # When a later scan succeeds, the earlier receipt still shows its original balance.
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-6 seconds') WHERE id=?",(event_id,))
+        second=self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders)
+        self.assertIn("8.5g",self.client.get(second.text).text)
+        self.assertIn("9g",self.client.get(path).text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
+        self.assertEqual(self.post(f"/undo/{event_id}").status_code,302)
+        reversed_page=self.client.get(path)
+        self.assertIn('class="not-recorded"',reversed_page.text)
+        self.assertIn("Scan reversed",reversed_page.text)
+
+    def test_phone_receipt_empty_unknown_invalid_and_expiry(self):
+        from unittest.mock import patch
+        url="/scan?display=1"
+        self.post("/correct/1",grams="0")
+        for payload,heading in (({"tag":"jar01"},"Container empty"),({"tag":"missing"},"Unknown tag"),({},"Invalid scan")):
+            response=self.client.post(url,json=payload,headers=self.scanheaders)
+            self.assertEqual(response.status_code,200)
+            page=self.client.get(response.text)
+            self.assertEqual(page.status_code,200)
+            self.assertIn('class="not-recorded"',page.text)
+            self.assertIn(heading,page.text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        invalid=self.client.get("/scan/confirmation/not-a-valid-signature")
+        self.assertEqual(invalid.status_code,404)
+        self.assertIn("Confirmation unavailable",invalid.text)
+        with patch("itsdangerous.timed.TimestampSigner.get_timestamp",return_value=1000000):
+            old_token=self.module.scan_receipt_serializer().dumps({"result":"unknown"})
+        with patch("itsdangerous.timed.TimestampSigner.get_timestamp",return_value=1000601):
+            expired=self.client.get("/scan/confirmation/"+old_token)
+        self.assertEqual(expired.status_code,404)
+        self.assertIn("Check Transactions",expired.text)
+        self.assertIn('class="not-recorded"',expired.text)
+        settings=self.client.get("/?tab=settings").text
+        self.assertIn("/scan?display=1",settings)
+        self.assertIn("Open URLs",settings)
+        self.assertIn('id="scan-url"',settings)
+        with self.client.get("/static/scan_confirmation.css") as css:
+            self.assertEqual(css.status_code,200)
+            self.assertIn(b"prefers-reduced-motion",css.data)
+
     def test_api_scan_duplicate_undo(self):
         self.assertEqual(self.client.get("/").status_code,200)
         self.assertEqual(self.client.post("/scan",json={"tag":"jar01"}).status_code,403)

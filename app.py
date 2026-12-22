@@ -596,29 +596,88 @@ def is_deduction(event):
     return ((event["delta"]==-1 and event["kind"] in ("scan","manual","legacy"))
             or (event["delta"]==-2 and event["kind"]=="manual"))
 
-def deduct(field, value, kind, amount=1):
+def deduct(field, value, kind, amount=1, receipt=False):
     assert field in ("id","tag")
     assert amount==1 or (amount==2 and field=="id" and kind=="manual")
+    def reply(message,status,confirmation,remaining=None):
+        data={"message":message}
+        if remaining is not None: data["remaining"]=remaining
+        if receipt: data["_receipt"]=confirmation
+        return data,status
     with db(True) as c:
         row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?",(value,)).fetchone()
-        if row is None: return {"message":"Unknown tag"},404
+        if row is None: return reply("Unknown tag",404,{"result":"unknown"})
         p=dict(row)
-        if p["remaining"]<=0: return {"message":"Container empty"},409
-        if p["remaining"]<amount: return {"message":"Not enough stock for this deduction"},409
+        if p["remaining"]<=0: return reply("Container empty",409,{"result":"empty","product":p["id"]})
+        if p["remaining"]<amount: return reply("Not enough stock for this deduction",409,{"result":"insufficient","product":p["id"]})
         if c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
                          AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone():
-            return {"message":"Duplicate ignored"},409
+            return reply("Duplicate ignored",409,{"result":"duplicate","product":p["id"]})
         remaining=p["remaining"]-amount
         c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
-        record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
-        return {"message":f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining","remaining":remaining/2},200
+        event_id=record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
+        return reply(f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining",200,{"result":"recorded","event":event_id},remaining/2)
+
+def scan_receipt_serializer():
+    return URLSafeTimedSerializer(app.secret_key,salt="scan-confirmation-v1")
+
+def scan_receipt_url(payload):
+    # A signed, short-lived URL contains only an event/product ID and outcome.
+    # Opening it is read-only and never performs a second deduction.
+    token=scan_receipt_serializer().dumps(payload)
+    return Response(url_for("scan_confirmation",token=token,_external=True),mimetype="text/plain")
 
 @app.post("/scan")
 def scan():
+    display=request.args.get("display")=="1"
     data=request.get_json(silent=True)
-    if not isinstance(data,dict) or not isinstance(data.get("tag"),str) or not data["tag"].strip(): return jsonify(message="Invalid tag"),400
-    result,status=deduct("tag",data["tag"],"scan")
-    return jsonify(result),status
+    if not isinstance(data,dict) or not isinstance(data.get("tag"),str) or not data["tag"].strip():
+        return scan_receipt_url({"result":"invalid"}) if display else (jsonify(message="Invalid tag"),400)
+    result,status=deduct("tag",data["tag"],"scan",receipt=display)
+    # Display mode returns the page URL as text even for a rejected scan. The
+    # Shortcut can open it with one action; unmodified clients retain JSON/status.
+    return scan_receipt_url(result["_receipt"]) if display else (jsonify(result),status)
+
+@app.get("/scan/confirmation/<token>")
+def scan_confirmation(token):
+    error_messages={
+        "unknown":("Unknown tag","This tag is not assigned to a container."),
+        "empty":("Container empty","No stock remains in this container."),
+        "insufficient":("Insufficient stock","There is not enough remaining stock."),
+        "duplicate":("Duplicate ignored","This tag was recorded recently."),
+        "invalid":("Invalid scan","The Shortcut did not send a valid tag name."),
+        "reversed":("Scan reversed","This scan was reversed or its container was cancelled."),
+        "expired":("Confirmation unavailable","This confirmation has expired or is invalid."),
+    }
+    receipt=None; name=None
+    try:
+        payload=scan_receipt_serializer().loads(token,max_age=600)
+        result=payload["result"]
+        if result=="recorded":
+            # Use the exact committed scan snapshot, not a subsequent jar balance.
+            with db() as c:
+                event=c.execute("""SELECT e.*,p.cancelled FROM events e JOIN products p ON p.id=e.product
+                    WHERE e.id=? AND e.kind='scan' AND e.delta=-1""",(payload["event"],)).fetchone()
+            if event is None: result="expired"
+            elif event["undone"] or event["cancelled"]: result="reversed"; name=event["product_name"]
+            else:
+                stamp=datetime.fromisoformat(event["time"]).replace(tzinfo=timezone.utc).astimezone(TZ)
+                receipt=dict(name=event["product_name"],deducted=-event["delta"]/2,
+                    remaining=event["after_units"]/2,capacity=event["start_snapshot"]/2,
+                    cost=event["cost"],value=event["price_snapshot"]*event["after_units"]/event["start_snapshot"],
+                    tag=event["tag_snapshot"],time=stamp.strftime("%d %b %Y · %H:%M:%S"))
+        elif result in ("empty","insufficient","duplicate"):
+            with db() as c:
+                product=c.execute("SELECT name FROM products WHERE id=? AND cancelled=0",(payload["product"],)).fetchone()
+            if product: name=product["name"]
+        elif result not in error_messages: result="expired"
+    except (BadSignature,KeyError,TypeError,ValueError):
+        result="expired"
+    heading,description=error_messages.get(result,("Scan recorded","Stock deduction saved."))
+    response=app.make_response((render_template("scan_confirmation.html",receipt=receipt,name=name,heading=heading,description=description),
+        404 if result=="expired" else 200))
+    response.headers["Content-Security-Policy"]="default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    return response
 
 @app.post("/use/<int:ident>")
 def use(ident):

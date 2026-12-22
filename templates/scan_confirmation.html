@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="{{'#155b3b' if receipt else '#583719'}}"><meta name="robots" content="noindex,nofollow">
+<title>{{heading}} · Flower Ledger</title>
+<link rel="stylesheet" href="{{url_for('static',filename='scan_confirmation.css')}}">
+</head>
+<body class="{{'confirmed' if receipt else 'not-recorded'}}">
+<main class="receipt" aria-labelledby="scan-heading">
+<div class="confirmation-icon" aria-hidden="true">{{'✓' if receipt else '!'}}</div>
+<h1 id="scan-heading">{{heading}}</h1>
+{% if receipt %}
+<h2 class="product">{{receipt.name}}</h2>
+<p class="deduction">−{{receipt.deducted|g}}</p>
+<p class="muted">Recorded from this container</p>
+<section class="balance-card" aria-label="Stock after scan">
+<span>Remaining stock</span>
+<strong>{{receipt.remaining|g}} <small>/ {{receipt.capacity|g}}</small></strong>
+<progress value="{{receipt.remaining}}" max="{{receipt.capacity}}" aria-label="Remaining stock"></progress>
+<div class="values"><div><span>Recorded cost</span><b>{{receipt.cost|gbp}}</b></div><div><span>Remaining value</span><b>{{receipt.value|gbp}}</b></div></div>
+</section>
+<p class="meta">{{receipt.tag or 'NFC scan'}} · {{receipt.time}}</p>
+{% else %}
+{% if name %}<h2 class="product">{{name}}</h2>{% endif %}
+<p class="description">{{description}}</p>
+<p class="no-deduction">{{"Check Transactions before scanning again." if heading=="Confirmation unavailable" else "No additional stock was deducted."}}</p>
+{% endif %}
+<a class="done" href="{{url_for('home',tab='overview')}}">Open Overview</a>
+</main>
+</body></html>
