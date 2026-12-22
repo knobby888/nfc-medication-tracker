@@ -27,8 +27,8 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 ## Pages and functionality
 
-- Overview: current stock, values, a card for every non-archived container with more than 0g remaining (including unassigned NFC tags) and a direct −0.5g manual deduction button on each stocked card, usage trend, delivery countdown, historical daily average and stock projections.
-- Containers: 10g registration, half-gram scans, measured corrections, product metadata, archived containers and reusable tags.
+- Overview: current stock, values, times ordered on each stocked tile, a card for every non-archived container with more than 0g remaining (including unassigned NFC tags) and a direct −0.5g manual deduction button on each stocked card, usage trend, delivery countdown, historical daily average and stock projections.
+- Containers: 10g registration, half-gram scans, measured corrections, product metadata, times ordered, archived containers, and restocking at the actual new price with a reusable tag.
 - Prescription cycles: automatic 28-day delivery schedule from a one-time prescription date, with delivery the following day and day 1 of each reporting cycle, countdown, dated purchases and recorded usage. Original manual cycle records are retained in a collapsed section.
 - Finances: purchase costs separate from usage value, device/consultation expenses, delivery-cycle and annual totals, known historical balances, reconciliation.
 - Catalogue: grouped purchase count, ratings, price-per-gram range and repeat purchases.
@@ -49,6 +49,8 @@ The database is authoritative. A local maintenance container refreshes the CSV f
 - daily_reports.csv
 - workbook_reference.csv
 - lifetime_usage.csv
+- lifetime_purchases.csv
+- order_counts.csv
 - prescription_schedule.csv
 
 The database migration adds fields without removing prior rows, records a migration-time opening balance, and retains an additional `data/pre-analytics.db` snapshot. Historical purchase dates, previous balances, tag identities and metadata not captured by the old software are not invented; enter missing purchase dates through Containers. Legacy deductions may include manual corrections. Older costs without snapshots are estimated at current recorded price. Monthly closing inventory is partial when past balance snapshots are unknown. Report dates use Europe/London; exact event times are UTC.
@@ -101,3 +103,14 @@ The visible Overview, Prescriptions and Finances pages check for changes every f
 Live inventory projections use the precise fractional days until the next delivery. Cycle-to-date rates use recorded usage and elapsed cycle time in 24-hour units, with a one-day minimum denominator to avoid extreme first-day estimates. These are inventory estimates, not dosage guidance. Actual stock and recorded usage never change because time passes; only recorded transactions change balances. The dated CSV reports and lifetime history retain their original transaction-based calculations.
 
 Test the server with `python -m unittest -v test_tracker.py` and the clock and simulated browser refresh with `node test_live.js`.
+
+
+## Tried counts, restocking and lifetime purchase value
+
+The Info sheet's **Tried** column is the opening count of times ordered for each strain. The dashboard and catalogue display that opening count plus new registered 10g purchases of the same case-insensitive product name. The original workbook reference is counted once, not multiplied by the number of container rows. A previously registered container to which the workbook reference was attached is assumed included in the opening Tried count; later matching registrations increment it. Unreferenced strains count their actual registered purchases. The original workbook values remain available in `workbook_reference.csv`; the combined totals are in `order_counts.csv`.
+
+Choose **Restock 10g** on an empty or archived container. Enter the price actually paid for the new 10g quantity, the date received, and optionally the new batch and NFC tag. The previous tag is offered when free. The app archives an empty active source, releases its tag, and creates a new active purchase with the same product details and the new price. Old purchase prices, scan snapshots and records remain unchanged. Each source container can be restocked once, preventing repeated clicks or concurrent submissions from buying the same container twice; use its replacement for the next restock, or register additional separately received containers. A conflicting tag is never taken from another container.
+
+The simplified Overview shows current-cycle statistics and two lifetime totals. Original finance reports are collapsed, with CSV files and transaction history retained. Purchase spend is separate from usage value and additional expenses. To initialise lifetime medication spending, choose **Overview → Lifetime totals → Manage lifetime opening totals** and upload the workbook (the importer reads the value directly beneath **Meds to Date** in column I of the Info sheet), or enter that amount manually. Preview and select the overlap policy: only newly registered purchases if the opening sum includes the current ledger, or all app purchases if none are included. The command `docker compose exec -T tracker python app.py set-purchase-baseline AMOUNT after` also saves a local opening total using the first policy. Repeating the same amount and policy preserves the original cutoff. This does not change your lifetime usage baseline, stock, or existing records.
+
+Lifetime purchase values are stored as an opening amount plus actual new purchase prices. Imported opening stock references are not new purchases; restocking adds one new purchase, not the previous reference cost. The audit of starting amounts and the active lifetime value is in `lifetime_purchases.csv`. All actual historical medication figures remain local; the repository contains only source code and synthetic tests.

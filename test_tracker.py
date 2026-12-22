@@ -478,4 +478,104 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.module.uk_midnight_ms("2030-04-01")-self.module.uk_midnight_ms("2030-03-31"),23*3600000)
         self.assertEqual(self.module.uk_midnight_ms("2030-10-28")-self.module.uk_midnight_ms("2030-10-27"),25*3600000)
 
+    def test_restock_new_price_order_count_and_history(self):
+        from decimal import Decimal
+        from openpyxl import Workbook
+        w=Workbook();sheet=w.active;sheet.title="info"
+        sheet.append(["Item","order QTY","Price","QTY","origional cost","Tried","2nd cost","Good"])
+        sheet.append(["Legacy flower",10,80,0,80,4,75,"✓"])
+        sheet.append(["Empty example",10,60,0,60,2,55,None])
+        buf=io.BytesIO();w.save(buf);buf.seek(0)
+        r=self.post("/import/workbook",workbook=(buf,"synthetic.xlsx"))
+        token=self.preview_token(r)
+        self.assertEqual(self.post("/import/confirm",token=token,selected=["0","1"]).status_code,302)
+        def get_data():
+            with self.module.db() as c: return self.module.dataset(c)
+        products=get_data()[0]
+        self.assertEqual(next(p for p in products if p["id"]==1)["times_ordered"],4)
+        self.assertEqual(self.post("/restock/1",price="95",tag="jar01").status_code,409)
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/archive/1").status_code,302)
+        before=self.read("SELECT * FROM products WHERE id=1")[0]
+        self.assertEqual(self.module.save_purchase_baseline(100000,"Synthetic Meds to Date","after"),True)
+        html=self.client.get("/?tab=inventory",headers=self.headers).text
+        self.assertIn('action="/restock/1"',html)
+        self.assertIn("4</b> times ordered",html)
+        self.assertEqual(self.post("/restock/1",price="",tag="jar01").status_code,400)
+        self.assertEqual(self.post("/restock/1",price="95",tag="jar01",batch="new batch").status_code,302)
+        rows=self.read("SELECT * FROM products WHERE restocked_from=1")
+        self.assertEqual(len(rows),1);new=rows[0]
+        self.assertEqual((new["remaining"],new["price"],new["tag"],new["archived"]),(20,95,"jar01",0))
+        self.assertEqual(self.read("SELECT * FROM products WHERE id=1")[0],before)
+        self.assertEqual(self.post("/restock/1",price="120",tag="jar01").status_code,302)
+        self.assertEqual(len(self.read("SELECT * FROM products WHERE restocked_from=1")),1)
+        self.assertEqual(self.scan("jar01").json["remaining"],9.5)
+        scan=self.read("SELECT * FROM events WHERE kind='scan'")[0]
+        self.assertEqual(scan["cost"],4.75)
+        self.assertEqual(scan["price_snapshot"],95)
+        with self.module.db() as c:
+            data=self.module.dataset(c); history=self.module.historical_purchase_imports(c)
+        stats=self.module.summarize(data,purchase_baseline=history[0])
+        self.assertEqual(stats["lifetime_purchase_total"],Decimal("1095.00"))
+        self.assertEqual(next(p for p in data[0] if p["id"]==new["id"])["times_ordered"],5)
+        self.assertEqual(next(p for p in stats["catalog"] if p["name"]=="Legacy flower")["times_ordered"],5)
+        html=self.client.get("/",headers=self.headers).text
+        self.assertIn("5</b> times ordered",html)
+        self.assertIn("£1,095.00",html)
+        order_rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/order_counts.csv",headers=self.headers).data.decode("utf-8-sig"))))
+        self.assertEqual(next(r for r in order_rows if r["Product"]=="Legacy flower")["Total times ordered"],"5")
+        rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/lifetime_purchases.csv",headers=self.headers).data.decode("utf-8-sig"))))
+        self.assertEqual(rows[0]["Lifetime medication purchase value GBP"],"1095.00")
+        # Existing imported empty catalogue rows can be restocked directly.
+        empty=next(p for p in data[0] if p["name"]=="Empty example")
+        self.assertEqual(self.post(f"/restock/{empty['id']}",price="50",tag="jar01").status_code,409)
+        self.assertEqual(self.post(f"/restock/{empty['id']}",price="50").status_code,302)
+        self.assertEqual(self.read("SELECT archived FROM products WHERE id=?",(empty["id"],))[0]["archived"],1)
+        self.assertEqual(next(p for p in get_data()[0] if p["restocked_from"]==empty["id"])["times_ordered"],3)
+        # Reapplying a baseline must not reset the earlier cutoff.
+        self.assertFalse(self.module.save_purchase_baseline(100000,"Synthetic again","after"))
+        with self.module.db() as c:
+            s=self.module.summarize(self.module.dataset(c),purchase_baseline=self.module.historical_purchase_imports(c)[0])
+        self.assertEqual(s["lifetime_purchase_total"],Decimal("1145.00"))
+
+    def test_purchase_baseline_info_label_and_modes(self):
+        from openpyxl import Workbook
+        from decimal import Decimal
+        w=Workbook();info=w.active;info.title="info";info["I12"]="Meds to Date";info["I13"]=1234.56;info["L16"]=5678
+        data=w.create_sheet("Data Jan 30");data["A2"]="Jan 30 to date";data["H2"]=99
+        buf=io.BytesIO();w.save(buf);buf.seek(0)
+        r=self.post("/historical-purchases/preview",workbook=(buf,"synthetic.xlsx"))
+        self.assertIn("£1,234.56",r.text)
+        self.assertIn("info!I13",r.text)
+        token=self.preview_token(r)
+        self.assertEqual(self.post("/historical-purchases/confirm",token=token,mode="after").status_code,302)
+        self.assertEqual(self.post("/historical-purchases/confirm",token=token,mode="after").status_code,302)
+        self.assertEqual(len(self.read("SELECT * FROM historical_purchase_imports")),1)
+        def total():
+            with self.module.db() as c: return self.module.summarize(self.module.dataset(c),purchase_baseline=self.module.historical_purchase_imports(c)[0])["lifetime_purchase_total"]
+        self.assertEqual(total(),Decimal("1234.56"))
+        self.assertEqual(self.post("/add",name="New product",price="66.37").status_code,302)
+        self.assertEqual(total(),Decimal("1300.93"))
+        self.assertEqual(self.post("/historical-purchases/confirm",token=token,mode="after").status_code,302)
+        self.assertEqual(total(),Decimal("1300.93"))
+        self.assertEqual(self.post("/historical-purchases/preview",total="-1").status_code,400)
+        self.assertEqual(self.post("/historical-purchases/confirm",token="bad",mode="all").status_code,400)
+        replacement=self.preview_token(self.post("/historical-purchases/preview",total="100"))
+        self.assertEqual(self.post("/historical-purchases/confirm",token=replacement,mode="all").status_code,302)
+        self.assertEqual(total(),Decimal("246.37"))
+        self.assertEqual(len(self.read("SELECT * FROM historical_purchase_imports")),2)
+
+    def test_concurrent_restock_and_tag_conflict(self):
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/archive/1").status_code,302)
+        self.assertEqual(self.post("/add",name="Other strain",tag="jar01",price="60").status_code,302)
+        self.assertEqual(self.post("/restock/1",price="65",tag="jar01").status_code,409)
+        def worker(_):
+            with self.module.app.test_client() as client:
+                return client.post("/restock/1",data={"csrf":self.module.CSRF,"price":"65","tag":"jar02"},headers=self.headers).status_code
+        with ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(worker,range(4)))
+        self.assertEqual(results,[302]*4)
+        self.assertEqual(len(self.read("SELECT * FROM products WHERE restocked_from=1")),1)
+        self.assertEqual(self.read("SELECT COUNT(*) AS n FROM events WHERE kind='registered'")[0]["n"],2)
+
 if __name__=="__main__": unittest.main()
