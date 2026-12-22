@@ -589,20 +589,30 @@ def edit(ident):
         return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
     return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
 
-def deduct(field, value, kind):
+# Only manual stock deductions can be 1g. NFC scans and legacy records
+# stay at 0.5g; corrections and cancellations are never counted as usage.
+DEDUCTION_SQL = "(delta=-1 AND kind IN ('scan','manual','legacy') OR delta=-2 AND kind='manual')"
+
+def is_deduction(event):
+    return ((event["delta"]==-1 and event["kind"] in ("scan","manual","legacy"))
+            or (event["delta"]==-2 and event["kind"]=="manual"))
+
+def deduct(field, value, kind, amount=1):
     assert field in ("id","tag")
+    assert amount==1 or (amount==2 and field=="id" and kind=="manual")
     with db(True) as c:
-        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?", (value,)).fetchone()
+        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?",(value,)).fetchone()
         if row is None: return {"message":"Unknown tag"},404
         p=dict(row)
         if p["remaining"]<=0: return {"message":"Container empty"},409
-        if c.execute("""SELECT 1 FROM events WHERE product=? AND delta=-1 AND undone=0
-                        AND kind IN ('scan','manual','legacy') AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone():
+        if p["remaining"]<amount: return {"message":"Not enough stock for this deduction"},409
+        if c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
+                         AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone():
             return {"message":"Duplicate ignored"},409
-        remaining=p["remaining"]-1
-        c.execute("UPDATE products SET remaining=? WHERE id=?", (remaining,p["id"]))
-        record(c,p,kind,-1,p["remaining"],remaining,p["price"]/p["start_units"])
-        return {"message":f"{p['name']}: 0.5g recorded. {remaining/2:g}g remaining","remaining":remaining/2},200
+        remaining=p["remaining"]-amount
+        c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
+        record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
+        return {"message":f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining","remaining":remaining/2},200
 
 @app.post("/scan")
 def scan():
@@ -613,7 +623,10 @@ def scan():
 
 @app.post("/use/<int:ident>")
 def use(ident):
-    result,status=deduct("id",ident,"manual")
+    # Older saved forms omit amount and continue to deduct half a gram.
+    amount={"0.5":1,"1":2}.get(request.form.get("amount","0.5"))
+    if amount is None: abort(400,"Choose 0.5g or 1g")
+    result,status=deduct("id",ident,"manual",amount)
     flash(result["message"],"ok" if status==200 else "error")
     if request.form.get("return_to") == "overview":
         return redirect(url_for("home",tab="overview",_anchor="stocked-containers"))
@@ -662,16 +675,17 @@ def correct(ident):
 @app.post("/undo/<int:ident>")
 def undo(ident):
     with db(True) as c:
-        e=c.execute("SELECT * FROM events WHERE id=? AND delta=-1 AND undone=0 AND kind IN ('scan','manual','legacy')",(ident,)).fetchone()
+        e=c.execute(f"SELECT * FROM events WHERE id=? AND {DEDUCTION_SQL} AND undone=0",(ident,)).fetchone()
         if not e: abort(409,"Already reversed or not a deduction")
         p=get_product(c,e["product"])
         # An absolute measurement supersedes earlier estimated deductions.
         if c.execute("SELECT 1 FROM events WHERE product=? AND id>? AND kind='correction'",(p["id"],ident)).fetchone():
             abort(409,"A later measurement superseded this deduction. Use a stock correction instead.")
-        if p["remaining"]>=p["start_units"]: abort(409,"Container is full")
-        c.execute("UPDATE products SET remaining=remaining+1 WHERE id=?",(p["id"],))
+        amount=-e["delta"]
+        if p["remaining"]+amount>p["start_units"]: abort(409,"Undo would exceed container capacity")
+        c.execute("UPDATE products SET remaining=remaining+? WHERE id=?",(amount,p["id"]))
         c.execute("UPDATE events SET undone=1 WHERE id=?",(ident,))
-        record(c,p,"undo",1,p["remaining"],p["remaining"]+1,-e["cost"] if e["cost"] is not None else None,reverses=ident)
+        record(c,p,"undo",amount,p["remaining"],p["remaining"]+amount,-e["cost"] if e["cost"] is not None else None,reverses=ident)
     flash("Deduction reversed; both records retained.")
     return redirect(url_for("home",tab="history"))
 
@@ -879,8 +893,9 @@ def dataset(c):
         e["display_name"]=e["product_name"] or p.get("name","Unknown")
         e["day"]=event_day(e["time"]).isoformat()
         e["cancelled"]=bool(p.get("cancelled",0))
-        e["is_usage"]=not e["cancelled"] and e["delta"]==-1 and not e["undone"] and e["kind"] in ("scan","manual","legacy")
-        e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)/p.get("start_units",20))) if e["is_usage"] else 0
+        e["is_usage"]=not e["cancelled"] and not e["undone"] and is_deduction(e)
+        e["usage_units"]=-e["delta"] if e["is_usage"] else 0
+        e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)*e["usage_units"]/p.get("start_units",20))) if e["is_usage"] else 0
         e["estimated_cost"]=e["is_usage"] and e["cost"] is None
         e["archived"]=p.get("archived",0)
     for p in products:
@@ -921,8 +936,9 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         else: unknown_purchases+=p["price"]
     for e in events:
         if e["is_usage"]:
-            d=daily[e["day"]]; d[0]+=.5; d[1]+=e["usage_cost"]
-            m=monthly[e["day"][:7]]; m["usage"]+=.5; m["cost"]+=e["usage_cost"]
+            amount=e["usage_units"]/2
+            d=daily[e["day"]]; d[0]+=amount; d[1]+=e["usage_cost"]
+            m=monthly[e["day"][:7]]; m["usage"]+=amount; m["cost"]+=e["usage_cost"]
     for x in expenses: monthly[x["date"][:7]]["expenses"]+=x["pence"]/100
     def window(start,end):
         v=[a for d,a in daily.items() if start<=d<=end]; return sum(a[0] for a in v),sum(a[1] for a in v)
@@ -937,7 +953,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     all_use,all_cost=window("0000",iso)
     historical_grams=Decimal(baseline["total_grams"]) if baseline else Decimal(0)
     cutoff=baseline["cutoff_event_id"] if baseline else 0
-    lifetime_app_usage=Decimal(sum(e["is_usage"] and e["day"]<=iso and e["id"]>cutoff for e in events))/2
+    lifetime_app_usage=Decimal(sum(e["usage_units"] for e in events if e["day"]<=iso and e["id"]>cutoff))/2
     lifetime_usage=historical_grams+lifetime_app_usage
     cycle=next((x for x in cycles if x["start"]<=iso<=x["end"]),None)
     next_delivery=min([x["delivery"] for x in cycles if x["delivery"]>=iso],default=None)

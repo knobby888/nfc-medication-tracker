@@ -28,12 +28,18 @@
 {% if s.schedule_start %}<input type="hidden" name="cycle_id" value="{{p.get('cycle_id') or ''}}">{% else %}<label>Prescription cycle<select name="cycle_id"><option value="">Unassigned</option>{% for c in cycles %}<option value="{{c.id}}" {% if p.get('cycle_id')==c.id %}selected{% endif %}>{{c.start|ukdate}} – {{c.end|ukdate}}</option>{% endfor %}</select></label>{% endif %}
 <label>Notes<input name="notes" value="{{p.get('notes','')}}" maxlength="2000" placeholder="Optional"></label>
 </div>{% endmacro %}
+{% macro deduction_buttons(p,return_to) %}
+<form class="stock-use manual-deductions" method="post" action="{{url_for('use',ident=p.id)}}">{{token()}}<input type="hidden" name="return_to" value="{{return_to}}">
+<button class="primary" type="submit" name="amount" value="0.5" aria-label="Record 0.5g deduction from {{p.name}}">−0.5g</button>
+<button class="deduct-one" type="submit" name="amount" value="1" aria-label="Record 1g deduction from {{p.name}}"{% if p.remaining<2 %} disabled title="Less than 1g remaining"{% endif %}>−1g</button>
+</form>
+{% endmacro %}
 {% macro container_card(p,return_to="inventory") %}
 <article class="panel container" id="container-{{p.id}}" data-container-state="{{'empty' if not p.remaining else 'stocked'}}"><div class="sectionhead"><div><h2>{{p.name}}</h2><p>{{p.manufacturer or 'Manufacturer not set'}}{% if p.thc %} · {{p.thc}}% THC{% endif %}</p></div><span class="status {{'low' if p.remaining<=4 else ''}}">{{'Empty' if p.remaining==0 else 'Low stock' if p.remaining<=4 else 'In stock'}}</span></div>
 <div class="balance"><strong>{{(p.remaining/2)|g}}</strong><span> / {{(p.start_units/2)|g}}</span></div><progress max="{{p.start_units}}" value="{{p.remaining}}"></progress>
 <p class="stock-orders"><b>{{p.times_ordered}}</b> time{{"s" if p.times_ordered!=1 else ""}} ordered</p><p class="subtle">{{p.balance_basis}} balance{% if p.measured_time %} · Last measured {{(p.measured_units/2)|g}} ({{p.measured_time[:10]|ukdate}}){% endif %}</p>
 <dl>{% if s.forecast_days %}<dt>Stock / days to next cycle</dt><dd data-live-stock="{{p.remaining/2}}">{{(p.remaining/2/s.forecast_days)|g}}</dd>{% endif %}{% if not p.import_opening %}<dt>Net reduction</dt><dd>{{((p.start_units-p.remaining)/2)|g}}</dd>{% endif %}<dt>{{"10g reference value" if p.import_opening else "Original purchase"}}</dt><dd>{{p.price|gbp}}</dd><dt>Price per gram</dt><dd>{{(p.price*2/p.start_units)|gbp}}</dd><dt>Remaining value</dt><dd>{{(p.price*p.remaining/p.start_units)|gbp}}</dd>{% if not p.import_opening %}<dt>Net stock reduction value</dt><dd>{{(p.price*(p.start_units-p.remaining)/p.start_units)|gbp}}</dd>{% endif %}</dl>
-{% if p.remaining %}<form method="post" action="{{url_for('use',ident=p.id)}}">{{token()}}<input type="hidden" name="return_to" value="{{return_to}}"><button class="primary full">Record −0.5g</button></form>{% else %}{{restock_form(p)}}{% endif %}
+{% if p.remaining %}{{deduction_buttons(p,return_to)}}{% else %}{{restock_form(p)}}{% endif %}
 {% if not p.archived %}<details><summary>Measured stock correction</summary><form method="post" action="{{url_for('correct',ident=p.id)}}">{{token()}}<input type="hidden" name="return_to" value="{{return_to}}"><label>Actual grams<input type="number" name="grams" min="0" max="{{p.start_units/2}}" step=".5" value="{{p.remaining/2}}" required></label><label>Reason<input name="reason" maxlength="250" placeholder="Optional"></label><button>Save measured weight</button></form></details>{% endif %}
 <details><summary>Edit details</summary><form method="post" action="{{url_for('edit',ident=p.id)}}">{{token()}}<input type="hidden" name="return_to" value="{{return_to}}">{{fields(p)}}<button>Save changes</button></form></details><a class="cancel-link" href="{{url_for('cancel_container',ident=p.id,return_to='overview' if p.remaining else 'inventory')}}">Undo added container</a>
 </article>
@@ -72,13 +78,17 @@
 <section class="panel" id="stocked-containers" data-live-region aria-labelledby="stocked-heading">
 {% for category,message in get_flashed_messages(with_categories=true) %}<div class="notice {{category}}">{{message}}</div>{% endfor %}
 <div class="sectionhead"><div><h2 id="stocked-heading">Containers with stock</h2><p>{{stocked|length}} container{{"s" if stocked|length!=1 else ""}} · {{s.remaining|g}} remaining</p></div><a href="{{url_for('home',tab='inventory')}}">Restock containers ›</a></div>
-{% if stocked %}<div class="stockgrid">{% for p in stocked %}
-<article class="stockcard" data-stock-id="{{p.id}}" id="container-{{p.id}}">
+{% if stocked %}<div class="stockgrid stock-rows">
+<div class="stock-row-labels" aria-hidden="true"><span>Product / NFC</span><span>Remaining stock</span><span>Stock value</span><span>Actions</span></div>
+{% for p in stocked %}
+<article class="stockcard stock-row {{'low-stock' if p.remaining<=4 else ''}}" data-stock-id="{{p.id}}" id="container-{{p.id}}">
+<div class="stock-identity">
 <div class="stockcardhead"><h3><a href="{{url_for('home',tab='container',ident=p.id)}}">{{p.name}}</a></h3><span class="status {{'low' if p.remaining<=4 else ''}}">{{'Low stock' if p.remaining<=4 else 'In stock'}}</span></div>
-<div class="stockbalance"><strong>{{(p.remaining/2)|g}}</strong><span> / {{(p.start_units/2)|g}}</span></div>
-<progress max="{{p.start_units}}" value="{{p.remaining}}" aria-label="{{p.name}} remaining stock"></progress>
-<p class="stock-orders"><b>{{p.times_ordered}}</b> time{{"s" if p.times_ordered!=1 else ""}} ordered</p><div class="stockcardfoot"><span>{{p.tag or 'Awaiting NFC tag'}}{% if p.thc %} · {{p.thc}}% THC{% endif %}</span><strong>{{(p.price*p.remaining/p.start_units)|gbp}}</strong></div>
-<form class="stock-use" method="post" action="{{url_for('use',ident=p.id)}}">{{token()}}<input type="hidden" name="return_to" value="overview"><button class="primary full" type="submit" aria-label="Record 0.5g deduction from {{p.name}}">−0.5g</button></form><a class="ghost stock-details" href="{{url_for('home',tab='container',ident=p.id)}}">Details / correct weight</a><a class="cancel-link" href="{{url_for('cancel_container',ident=p.id,return_to='overview')}}">Undo added container</a>
+<div class="stock-meta"><span>{{p.tag or 'Awaiting NFC tag'}}{% if p.thc %} · {{p.thc}}% THC{% endif %}</span><p class="stock-orders"><b>{{p.times_ordered}}</b> time{{"s" if p.times_ordered!=1 else ""}} ordered</p></div>
+</div>
+<div class="stock-measure"><div class="stock-quantity"><div class="stockbalance"><strong>{{(p.remaining/2)|g}}</strong><span> / {{(p.start_units/2)|g}}</span></div><progress max="{{p.start_units}}" value="{{p.remaining}}" aria-label="{{p.name}} remaining stock"></progress></div>
+<div class="stock-row-value"><span class="stock-value-label">Stock value</span><strong>{{(p.price*p.remaining/p.start_units)|gbp}}</strong></div></div>
+<div class="stock-row-actions">{{deduction_buttons(p,'overview')}}<a class="ghost stock-details" title="Details / correct weight" aria-label="Details / correct weight: {{p.name}}" href="{{url_for('home',tab='container',ident=p.id)}}">Details</a><a class="cancel-link" title="Undo added container" aria-label="Undo added container: {{p.name}}" href="{{url_for('cancel_container',ident=p.id,return_to='overview')}}">Undo</a></div>
 </article>{% endfor %}</div>{% else %}<p>No containers currently contain stock. <a href="{{url_for('home',tab='inventory')}}">Register or import containers</a> to get started.</p>{% endif %}
 </section>
 <div class="metrics" id="live-overview-metrics" data-live-region>
@@ -93,7 +103,7 @@
 {{metric('Stock / days to next cycle',s.stock_delivery_ratio|g,'Inventory ratio only; not a recommended dose','stock_delivery_ratio')}}
 
 </div>
-<section class="panel" id="live-usage-chart" data-live-region><div class="sectionhead"><div><h2>Recorded stock usage</h2><p>Half-gram deductions, excluding corrections and reversals</p></div>{% if s.schedule_start and period!='cycle' %}<a href="{{url_for('home',period='cycle')}}">Return to current cycle ›</a>{% endif %}</div>
+<section class="panel" id="live-usage-chart" data-live-region><div class="sectionhead"><div><h2>Recorded stock usage</h2><p>Recorded 0.5g and 1g deductions, excluding corrections and reversals</p></div>{% if s.schedule_start and period!='cycle' %}<a href="{{url_for('home',period='cycle')}}">Return to current cycle ›</a>{% endif %}</div>
 <div class="chart" aria-label="Recorded stock usage in grams">{% for b in bars %}<div class="chartcol" title="{{b.label}}: {{b.amount|g}}"><span class="chartnum">{{b.amount|g if b.amount else ''}}</span><div class="track"><div class="bar" style="height:{{100*b.amount/peak}}%"></div></div>{% if loop.first or loop.last or loop.index0 % (1 if bars|length<=7 else (bars|length//6))==0 %}<small>{{b.label}}</small>{% else %}<small>&nbsp;</small>{% endif %}</div>{% endfor %}</div><p class="subtle">{% if period=='cycle' and s.cycle %}Since delivery {{s.cycle.start|ukdate}} · {% elif period!='cycle' %}Rolling {{period}} days · {% endif %}{{'Weekly totals' if period==365 else 'Daily totals'}} · UK local dates</p></section>
 <div class="twocol"><section class="panel" id="live-current-cycle" data-live-region><h2>Current delivery cycle</h2>{% if s.cycle %}<p>{{s.cycle.start|ukdate}} – {{s.cycle.end|ukdate}}{% if s.schedule_start %} · Day {{s.cycle.day}} of 28{% endif %}</p>{% if s.schedule_start %}<progress value="{{s.cycle.day}}" max="28" aria-label="Current cycle day"></progress>{% endif %}<dl><dt>Recorded usage in cycle</dt><dd>{{s.cycle_use|g}}</dd><dt>Recorded usage cost</dt><dd>{{s.cycle_cost|gbp}}</dd>{% if not s.schedule_start or s.cycle.allowance_units is not none %}<dt>Prescribed allowance</dt><dd>{{(s.cycle.allowance_units/2)|g if s.cycle.allowance_units is not none else 'Not set'}}</dd>{% endif %}</dl>{% else %}<p>Set up your automatic 28-day prescription schedule.</p><a href="{{url_for('home',tab='cycles')}}">Set up schedule ›</a>{% endif %}</section>
 <section class="panel" id="lifetime"><div class="sectionhead"><h2>Lifetime totals</h2></div>

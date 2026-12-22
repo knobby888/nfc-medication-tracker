@@ -244,6 +244,95 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
         self.assertEqual(self.post("/use/1",return_to="https://example.com").location,"/?tab=inventory")
 
+    def test_one_gram_manual_deduction_counts_full_weight_and_cost(self):
+        from decimal import Decimal
+        today=self.module.local_today()
+        schedule=(today-timedelta(days=1)).isoformat()
+        self.module.save_schedule_start(schedule)
+        def totals():
+            with self.module.db() as c:
+                return self.module.summarize(self.module.dataset(c),schedule=schedule)
+        before=totals()
+        html=self.client.get("/?tab=overview").text
+        self.assertIn('class="stockgrid stock-rows"',html)
+        self.assertIn('name="amount" value="0.5"',html)
+        self.assertIn('class="deduct-one" type="submit" name="amount" value="1"',html)
+        self.assertIn("Record 1g deduction from Legacy flower",html)
+        self.assertIn("Record 1g deduction from Legacy flower",self.client.get("/?tab=container&ident=1").text)
+        for bad in ("0","2","-1","1.5","", "nan"):
+            self.assertEqual(self.post("/use/1",amount=bad).status_code,400,bad)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        response=self.post("/use/1",amount="1",return_to="overview")
+        self.assertEqual(response.location,"/?tab=overview#stocked-containers")
+        events=self.read("SELECT * FROM events WHERE kind='manual'")
+        self.assertEqual(len(events),1)
+        event=events[0]
+        self.assertEqual((event["delta"],event["before_units"],event["after_units"],event["cost"]),(-2,19,17,8))
+        after=totals()
+        for field in ("remaining","value","today_use","week","cycle_use","all_use","month_use","year_use","cycle_cost","all_cost"):
+            change={"remaining":-1,"value":-8,"cycle_cost":8,"all_cost":8}.get(field,1)
+            self.assertAlmostEqual(after[field],before[field]+change,msg=field)
+        self.assertEqual(after["lifetime_app_usage"],before["lifetime_app_usage"]+Decimal("1"))
+        self.assertEqual(after["lifetime_usage"],before["lifetime_usage"]+Decimal("1"))
+        self.assertEqual(after["lifetime_purchase_total"],before["lifetime_purchase_total"])
+        self.assertEqual(after["daily"][today.isoformat()][0],before["daily"].get(today.isoformat(),[0,0])[0]+1)
+        csvdata=self.client.get("/csv/transactions.csv?kind=manual").data.decode("utf-8-sig")
+        row=list(csv.DictReader(io.StringIO(csvdata)))[0]
+        self.assertEqual((row["Change grams (signed)"],row["Remaining grams"],row["Recorded usage cost GBP (signed)"]),("-1.0","8.5","8.00"))
+        self.assertIn(f'action="/undo/{event["id"]}"',self.client.get("/?tab=history").text)
+        # One-gram double-clicks and NFC scans also share the debounce window.
+        self.post("/use/1",amount="1")
+        self.post("/use/1",amount="0.5")
+        self.assertEqual(self.scan().status_code,409)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='manual'")),1)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
+        self.assertEqual(self.post(f'/undo/{event["id"]}').status_code,302)
+        self.assertEqual(self.post(f'/undo/{event["id"]}').status_code,409)
+        undo=self.read("SELECT * FROM events WHERE kind='undo'")[0]
+        self.assertEqual((undo["delta"],undo["before_units"],undo["after_units"],undo["cost"]),(2,17,19,-8))
+        reversed_totals=totals()
+        for field in ("remaining","value","today_use","cycle_use","cycle_cost","all_use","all_cost","lifetime_usage","lifetime_app_usage"):
+            self.assertEqual(reversed_totals[field],before[field],field)
+        # Even with an extra amount field, the external NFC API remains at 0.5g.
+        r=self.client.post("/scan",headers=self.scanheaders,json={"tag":"jar01","amount":"1"})
+        self.assertEqual(r.json["remaining"],9)
+        self.assertEqual(self.read("SELECT delta FROM events WHERE kind='scan'")[0]["delta"],-1)
+        self.assertEqual(self.post("/use/1",amount="1").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+
+    def test_one_gram_exact_empty_and_insufficient_stock(self):
+        self.post("/correct/1",grams="0.5")
+        html=self.client.get("/?tab=overview").text
+        self.assertIn('value="1" aria-label="Record 1g deduction from Legacy flower" disabled',html)
+        self.assertEqual(self.post("/use/1",amount="1",return_to="overview").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],1)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='manual'"),[])
+        self.post("/correct/1",grams="1")
+        self.assertEqual(self.post("/use/1",amount="1",return_to="overview").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
+        self.assertNotIn('data-stock-id="1"',self.client.get("/?tab=overview").text)
+        self.assertIn('id="container-1" data-container-state="empty"',self.client.get("/?tab=inventory").text)
+        event=self.read("SELECT * FROM events WHERE kind='manual'")[0]
+        self.assertEqual(self.post(f'/undo/{event["id"]}').status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],2)
+        self.assertIn('data-stock-id="1"',self.client.get("/?tab=overview").text)
+        self.assertEqual(self.post("/use/1",amount="1").status_code,302)
+        event=self.read("SELECT * FROM events WHERE kind='manual' ORDER BY id DESC")[0]
+        self.post("/correct/1",grams="0.5")
+        self.assertEqual(self.post(f'/undo/{event["id"]}').status_code,409)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],1)
+
+    def test_concurrent_mixed_manual_deductions_record_once(self):
+        def worker(weight):
+            with self.module.app.test_client() as client:
+                return client.post("/use/1",data={"csrf":self.module.CSRF,"amount":weight,"return_to":"overview"}).status_code
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            self.assertEqual(list(pool.map(worker,["1","0.5","1","0.5","1"])),[302]*5)
+        events=self.read("SELECT * FROM events WHERE kind='manual'")
+        self.assertEqual(len(events),1)
+        self.assertIn(events[0]["delta"],(-1,-2))
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19+events[0]["delta"])
+
     def test_stock_and_restock_views_are_disjoint(self):
         response=self.post("/add",name="Another flower",price="65")
         other=self.read("SELECT id FROM products WHERE name='Another flower'")[0]["id"]
@@ -1010,7 +1099,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.client.get('/kiosk',headers=self.headers).status_code,200)
         with self.client.get('/static/kiosk.css') as response: self.assertEqual(response.status_code,200)
         with self.client.get('/static/kiosk.js') as response: self.assertEqual(response.status_code,200)
-        self.assertEqual(self.client.get('/static/app.js').status_code,200)
+        with self.client.get('/static/app.js') as response: self.assertEqual(response.status_code,200)
         self.assertEqual(self.post('/kiosk/settings',action='enable').status_code,302)
         key=self.read("SELECT value FROM settings WHERE key='kiosk_read_key'")[0]['value']
         self.assertGreaterEqual(len(key),40)
