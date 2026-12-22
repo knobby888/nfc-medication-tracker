@@ -966,7 +966,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         m.update(balance_at(end_day))
         a=annual[k[:4]]
         for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]+=m[field]
-    finance_bars=[dict(label=date.fromisoformat(x["start"]).strftime("%d %b %y"),amount=x["total_spend"]) for x in recorded_cycles[-12:]]
+    finance_bars=[dict(label=date.fromisoformat(x["start"]).strftime("%d %b %y"),amount=x["purchase_cost"]) for x in recorded_cycles[-12:]]
     return dict(finance_bars=finance_bars,finance_peak=max([1]+[b["amount"] for b in finance_bars]),today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
         catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()),repeat_count=max(0,len(purchases)-len({p["name"].casefold() for p in purchases})), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in purchases),
         average=average,avg_days=avg_days,daily_cost=daily_cost,stock_days=remaining/average if average else None,
@@ -1030,6 +1030,7 @@ def exports(data, history=(), schedule=None, purchase_history=()):
         current_lines += [(c["start"],c["end"],p["date"],"Medication purchase",p["id"],p["name"],"Flower",p["grams"],cash(p["price"])) for p in c["purchase_items"]]
         current_lines += [(c["start"],c["end"],x["date"],"Additional expense",x["id"],x["description"],x["category"],None,cash(x["pence"]/100)) for x in c["expense_items"]]
     result["current_cycle_spending.csv"]=csv_bytes(["Cycle start","Cycle end","Recorded date","Type","Record ID","Product or description","Category","Purchased grams","Amount GBP"],sorted(current_lines,key=lambda row:(row[2],row[3],row[4])))
+    result["current_cycle_purchases.csv"]=csv_bytes(["Cycle start","Cycle end","Purchase date","Container ID","Product","Purchased grams","Amount GBP"],((row[0],row[1],row[2],row[4],row[5],row[7],row[8]) for row in sorted(current_lines,key=lambda row:(row[2],row[4])) if row[3]=="Medication purchase"))
     result["expenses.csv"]=csv_bytes(["Expense ID","Date","Category","Description","Amount GBP"],((x["id"],x["date"],x["category"],x["description"],cash(x["pence"]/100)) for x in expenses))
     result["monthly_reports.csv"]=csv_bytes(["Month","Dated flower purchases grams","Dated flower purchase expenditure GBP","Net recorded usage grams","Recorded usage cost GBP (legacy estimated where unknown)","Other expenses GBP","Total purchase plus expense GBP","Known period-end grams (current month to date)","Known period-end value GBP","Containers with known balance","Containers without known balance"],
         ((k,x["purchased_g"],cash(x["purchase"]),x["usage"],cash(x["cost"]),cash(x["expenses"]),cash(x["purchase"]+x["expenses"]),x["balance"],cash(x["balance_value"]),x["known"],x["unknown"]) for k,x in s["monthly"].items()))
@@ -1222,7 +1223,7 @@ def home():
     return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=tiles,product_links=product_jump_links(tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_purchases.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None,clock=clock,countdown=countdown)
 
 if __name__=="__main__":

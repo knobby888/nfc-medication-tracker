@@ -405,7 +405,9 @@ class TrackerTests(unittest.TestCase):
         finance=self.client.get("/?tab=finance",headers=self.headers)
         self.assertEqual(finance.status_code,200,finance.text)
         self.assertIn("28-day delivery cycle reports",finance.text)
-        self.assertIn("£77.00",finance.text)
+        self.assertIn("£70.00",finance.text)
+        self.assertNotIn("£77.00",finance.text)
+        self.assertEqual([b["amount"] for b in s["finance_bars"]],[60,70])
         self.assertNotIn("This month total spend",finance.text)
         rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/prescription_schedule.csv",headers=self.headers).data.decode("utf-8-sig"))))
         self.assertEqual(rows[0]["Total spend GBP"],"65.00")
@@ -873,12 +875,13 @@ class TrackerTests(unittest.TestCase):
         self.assertAlmostEqual(cycle["total_spend"],219.75)
         html=self.client.get("/?tab=finance",headers=self.headers).text
         self.assertIn('href="#cycle-medication-purchases"',html)
-        self.assertIn('href="#cycle-total-spend"',html)
+        self.assertNotIn("This cycle total spend",html)
+        self.assertNotIn('action="/expense"',html)
         import re
         breakdown=re.search(r'id="live-cycle-spending-breakdown".*?</section>',html,re.S).group(0)
-        for label in ("Delivery day flower","Today's flower","Consultation fee","Vaporizer accessory","£149.75","£219.75"):
+        for label in ("Delivery day flower","Today's flower","£149.75"):
             self.assertIn(label.replace("'","&#39;"),breakdown)
-        for label in ("Earlier purchase","Future purchase","Imported opening stock","Cancelled entry","Old expense","Future expense"):
+        for label in ("Earlier purchase","Future purchase","Imported opening stock","Cancelled entry","Old expense","Future expense","Consultation fee","Vaporizer accessory","£219.75"):
             self.assertNotIn('<td>'+label,breakdown)
         csvdata=self.client.get("/csv/current_cycle_spending.csv",headers=self.headers)
         self.assertEqual(csvdata.status_code,200)
@@ -887,9 +890,18 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(sum(Decimal(r["Amount GBP"]) for r in rows),Decimal("219.75"))
         self.assertEqual(sum(Decimal(r["Amount GBP"]) for r in rows if r["Type"]=="Medication purchase"),Decimal("149.75"))
         self.assertTrue((self.root/"csv"/"current_cycle_spending.csv").exists())
+        purchases=self.client.get("/csv/current_cycle_purchases.csv",headers=self.headers)
+        self.assertEqual(purchases.status_code,200)
+        purchase_rows=list(csv.DictReader(io.StringIO(purchases.data.decode("utf-8-sig"))))
+        self.assertEqual(len(purchase_rows),2)
+        self.assertEqual(sum(Decimal(r["Amount GBP"]) for r in purchase_rows),Decimal("149.75"))
+        self.assertEqual(self.read("SELECT COUNT(*) n FROM expenses")[0]["n"],4)
+        self.assertIn("Previous expense records",html)
         overview=self.client.get("/",headers=self.headers).text
         hero=overview.split('id="live-overview-hero"',1)[1].split('<section class="panel" id="stocked-containers"',1)[0]
-        for label in ("Remaining stock value","Cycle purchases","Cycle total spend","Cycle usage value","Recorded today","Used this cycle","£149.75","£219.75","?tab=finance#cycle-medication-purchases","?tab=finance#cycle-total-spend"):
+        for label in ("Remaining stock value","Cycle purchases","Daily recorded cost","Cycle usage value","Recorded today","Used this cycle","£149.75","?tab=finance#cycle-medication-purchases"):
             self.assertIn(label,hero)
+        self.assertNotIn("Cycle total spend",hero)
+        self.assertNotIn("£219.75",hero)
 
 if __name__=="__main__": unittest.main()
