@@ -824,6 +824,8 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn("Original spreadsheet information",html)
         self.assertNotIn("Product catalogue",html)
         self.assertIn('id="product-search"',html)
+        self.assertLess(html.index('id="product-index"'),html.index('id="container-1"'))
+        self.assertLess(html.index('id="new"'),html.index('Import your Excel stock list'))
         index=re.search(r'<div class="product-links".*?</div>',html,re.S).group(0)
         self.assertEqual(re.findall(r'data-product-name="([^"]+)"',index),["Apple flower","Legacy flower","Zebra flower"])
         self.assertIn('data-product-name="Legacy flower" href="#container-1"',index)
