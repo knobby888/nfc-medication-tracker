@@ -67,9 +67,7 @@
 <div class="hero-inventory"><p class="eyebrow">Current inventory</p><h2>{{s.remaining|g}}</h2><p>{{stocked|length}} container{{"s" if stocked|length!=1 else ""}} with stock</p><a class="ghost" href="{{url_for('home',tab='inventory')}}">Restock containers ›</a></div>
 <div class="hero-metrics" aria-label="Inventory and cycle summary">
 <div class="hero-stat"><span>Remaining stock value</span><strong>{{s.value|gbp}}</strong></div>
-{% if s.schedule_start and s.cycle %}
-<a class="hero-stat hero-stat-link" href="{{url_for('home',tab='finance')}}#cycle-medication-purchases"><span>Cycle purchases</span><strong>{{s.cycle.purchase_cost|gbp}}</strong></a>
-{% else %}<div class="hero-stat"><span>Cycle purchases</span><strong>—</strong></div>{% endif %}
+<div class="hero-stat"><span>Daily recorded average</span><strong data-live-value="average">{{s.average|g}}</strong></div>
 <div class="hero-stat"><span>Cycle usage value</span><strong>{{s.cycle_cost|gbp if s.schedule_start and s.cycle else '—'}}</strong></div>
 <div class="hero-stat"><span>Daily recorded cost</span><strong data-live-value="daily_cost">{{s.daily_cost|gbp}}</strong></div>
 <div class="hero-stat"><span>Recorded today</span><strong>{{s.today_use|g}}</strong></div>

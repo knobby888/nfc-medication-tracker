@@ -134,7 +134,7 @@ On Finances, click **This cycle medication purchases** to jump to the individual
 
 Current finance tiles and charts focus on medication purchases and usage value. The additional expense entry form and duplicate combined-spending tile have been removed. Previously recorded non-medication expenses remain in historical records and the existing CSV files, including `current_cycle_spending.csv`, without changing medication purchase totals.
 
-The Overview inventory hero includes six compact live tiles for remaining stock value, cycle medication purchases, daily recorded cost, cycle usage value, recorded today, and used this cycle. The purchase tile links directly to the medication purchase breakdown.
+The Overview inventory hero includes six compact live tiles for remaining stock value, daily recorded average (grams per day using elapsed delivery-cycle time), daily recorded cost, cycle usage value, recorded today, and used this cycle. The daily average updates live using the same calculation as the detailed Overview metric. Cycle medication purchases and their breakdown remain on Finances.
 
 ### Green phone confirmation after scanning an NFC tag
 

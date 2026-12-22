@@ -718,6 +718,10 @@ class TrackerTests(unittest.TestCase):
         self.assertIn('data-live-days>18</b>',resp.text)
         self.assertIn('data-live-time>11h 30m 00s',resp.text)
         self.assertIn('data-live-value="stock_delivery_ratio"',resp.text)
+        hero=resp.text.split('id="live-overview-hero"',1)[1].split('<section class="panel" id="stocked-containers"',1)[0]
+        self.assertIn('<span>Daily recorded average</span><strong data-live-value="average">0.05g</strong>',hero)
+        self.assertNotIn("Cycle purchases",hero)
+        self.assertEqual(resp.text.count('data-live-value="average">0.05g'),2)
 
     def test_live_status_detects_scans_and_midnight_rollover(self):
         from datetime import datetime, timezone
@@ -1204,8 +1208,10 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("Previous expense records",html)
         overview=self.client.get("/",headers=self.headers).text
         hero=overview.split('id="live-overview-hero"',1)[1].split('<section class="panel" id="stocked-containers"',1)[0]
-        for label in ("Remaining stock value","Cycle purchases","Daily recorded cost","Cycle usage value","Recorded today","Used this cycle","£149.75","?tab=finance#cycle-medication-purchases"):
+        for label in ("Remaining stock value","Daily recorded average","Daily recorded cost","Cycle usage value","Recorded today","Used this cycle",'data-live-value="average"'):
             self.assertIn(label,hero)
+        self.assertNotIn("Cycle purchases",hero)
+        self.assertNotIn("?tab=finance#cycle-medication-purchases",hero)
         self.assertNotIn("Cycle total spend",hero)
         self.assertNotIn("£219.75",hero)
 
@@ -1344,7 +1350,7 @@ class TrackerTests(unittest.TestCase):
         self.assertIn(f'data-purchase-id="{ident}"',finance)
         self.assertIn("Dated spreadsheet purchase",finance)
         self.assertNotIn(f'data-purchase-id="{undated}"',finance)
-        self.assertIn("£72.50",self.client.get("/?tab=overview").text)
+        self.assertIn("£72.50",finance)
         purchase_rows=csv_rows("current_cycle_purchases.csv")
         self.assertEqual(len(purchase_rows),1)
         self.assertEqual((purchase_rows[0]["Purchased grams"],purchase_rows[0]["Amount GBP"],purchase_rows[0]["Purchase source"]),("10.0","72.50","Spreadsheet (dated)"))
