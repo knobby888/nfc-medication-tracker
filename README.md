@@ -30,7 +30,7 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 - Overview: current stock, values, compact stock rows for every non-archived container with more than 0g remaining (including unassigned NFC tags), times ordered, remaining weight and value, and separate green −0.5g and blue −1g manual deduction buttons, usage trend, delivery countdown, historical daily average and stock projections.
 - Containers: empty jars only, searchable alphabetical restock links, 10g registration, half-gram scans, measured corrections, product metadata, times ordered, and empty containers with Restock at the actual new price while keeping their NFC tags.
 - Prescription cycles: automatic 28-day delivery schedule from a one-time prescription date, with delivery the following day and day 1 of each reporting cycle, countdown, dated purchases and recorded usage. Original manual cycle records are retained in a collapsed section.
-- Finances: medication purchase costs separate from usage value, delivery-cycle and annual medication totals, historical expense records, known balances, and reconciliation.
+- Finances: medication purchase costs separate from usage value, delivery-cycle and annual medication totals, historical expense records and known balances.
 - Transactions: paginated search and filters, event types, undo, filtered detailed CSV, timestamped event snapshots.
 - NFC & backups: setup instructions, CSV and SQLite backup downloads.
 
@@ -122,7 +122,9 @@ Choose **Undo added container** on Overview (stocked containers) or on its tile 
 
 ### Resetting NFC assignments
 
-On the existing Pi, open **NFC & backups → NFC tag setup → Clear all NFC assignments**, tick the confirmation and click Clear all assignments once. The app releases every currently linked tag, retaining the names as reusable choices and preserving stock, order counts, scans, original prices and history. This is an explicit one-time action, not a reset on every upgrade. Tag scans will not work until the tag is linked to a stocked container again. The Restock and Register dropdown excludes tags owned by stocked jars, but includes tags on empty jars and previously used names. To add a new numbered tag, leave the saved dropdown blank and enter the exact new name matching your phone automation.
+On the existing Pi, open **NFC & backups → NFC tag setup → Clear all NFC assignments**, tick the confirmation and click Clear all assignments once. The app releases every currently linked tag, retaining the names as reusable choices and preserving stock, order counts, scans, original prices and history. This is an explicit one-time action, not a reset on every upgrade. Tag scans will not work until the tag is linked to a stocked container again. Restock, Register and NFC setup dropdowns show only available tag names, without old product labels. Tags held by stocked jars are excluded; tags held by empty jars or previously released can be assigned to any product. Existing tag associations and automatic reassignment behaviour are unchanged. To add a new numbered tag, leave the saved dropdown blank and enter the exact new name matching your phone automation.
+
+Net stock reduction weight and value are omitted from the web interface to keep container and finance views simple; the original figures remain available in the inventory CSV and underlying ledger.
 
 The Containers page provides a compact alphabetical product index and name search for empty jars available to restock. Duplicate strain names share one link with a count. Original spreadsheet details are retained in the database and CSV exports but are not displayed as panels. The former Product catalogue page redirects to Containers.
 

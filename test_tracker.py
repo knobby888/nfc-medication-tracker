@@ -931,6 +931,33 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.read("SELECT tag FROM products WHERE id=1")[0]["tag"],"jar01")
         self.assertEqual(self.read("SELECT tag FROM products WHERE restocked_from=?",(empty,))[0]["tag"],"jar10")
 
+    def test_simplified_tag_choices_and_no_net_stock_reduction_in_ui(self):
+        import re
+        self.post("/correct/1",grams="0")
+        self.post("/add",name="Other empty",tag="jar02",price="60")
+        other=self.read("SELECT id FROM products WHERE name='Other empty'")[0]["id"]
+        self.post(f"/correct/{other}",grams="0")
+        self.post("/add",name="Busy tag",tag="jar03",price="60")
+        self.post("/add",name="Unassigned stocked",price="80")
+        current=self.read("SELECT id FROM products WHERE name='Unassigned stocked'")[0]["id"]
+        before=self.read("SELECT * FROM products ORDER BY id")
+        for path in ("/?tab=inventory","/?tab=settings"):
+            page=self.client.get(path).text
+            tag_choices=re.findall(r'<select name="tag".*?</select>',page,re.S)
+            self.assertTrue(tag_choices,path)
+            for dropdown in tag_choices:
+                options=re.findall(r'<option value="([^"]+)"[^>]*>([^<]*)</option>',dropdown)
+                self.assertEqual(options,[("jar01","jar01"),("jar02","jar02")],path)
+            self.assertNotIn("— reusable (",page)
+        for path in ("/?tab=inventory",f"/?tab=container&ident={current}","/?tab=finance"):
+            page=self.client.get(path).text.lower()
+            self.assertNotIn("net stock reduction",page,path)
+            self.assertNotIn("net reduction",page,path)
+        csvdata=self.client.get("/csv/inventory.csv").data.decode("utf-8-sig")
+        self.assertIn("Net stock reduction grams",csvdata)
+        self.assertIn("Net stock reduction value GBP",csvdata)
+        self.assertEqual(self.read("SELECT * FROM products ORDER BY id"),before)
+
     def test_reassign_empty_tag_from_dropdown_without_affecting_purchases(self):
         self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
         self.assertEqual(self.post("/add",name="Another jar",new_tag="jar02",price="60").status_code,302)
@@ -939,7 +966,9 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post("/add",name="Stocked jar",tag="jar03",price="70").status_code,302)
         html=self.client.get("/?tab=inventory",headers=self.headers).text
         self.assertIn('<option value="jar01" selected>',html)
-        self.assertIn('<option value="jar02">jar02 — reusable',html)
+        self.assertIn('<option value="jar02">jar02</option>',html)
+        self.assertIn('<option value="jar01" selected>jar01</option>',html)
+        self.assertNotIn("— reusable (",html)
         self.assertNotIn('<option value="jar03">',html)
         self.assertEqual(self.post("/restock/1",price="75",tag="jar02",new_tag="jar04").status_code,400)
         self.assertEqual(self.post("/restock/1",price="75",tag="jar03").status_code,409)
