@@ -100,7 +100,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
         # When a later scan succeeds, the earlier receipt still shows its original balance.
         with self.module.db(True) as c:
-            c.execute("UPDATE events SET time=datetime('now','-6 seconds') WHERE id=?",(event_id,))
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event_id,))
         second=self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders)
         self.assertIn("8.5g",self.client.get(second.text).text)
         self.assertIn("9g",self.client.get(path).text)
@@ -109,6 +109,42 @@ class TrackerTests(unittest.TestCase):
         reversed_page=self.client.get(path)
         self.assertIn('class="not-recorded"',reversed_page.text)
         self.assertIn("Scan reversed",reversed_page.text)
+
+    def test_ten_second_nfc_cooldown_is_per_tag(self):
+        self.assertEqual(self.post("/add",name="Another flower",tag="jar02",price="70").status_code,302)
+        self.assertEqual(self.scan().status_code,200)
+        event=self.read("SELECT * FROM events WHERE kind='scan'")[0]
+        self.assertEqual(self.scan("jar02").status_code,200)
+        # An attempt beyond the old five-second window is still rejected.
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-8 seconds') WHERE id=?",(event["id"],))
+        self.assertEqual(self.scan().status_code,409)
+        response=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders)
+        warning=self.client.get(response.text)
+        self.assertIn("Wait at least 10 seconds",warning.text)
+        self.assertIn('class="not-recorded"',warning.text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),2)
+        # Expiry is based on the successful scan, not any rejected retry.
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event["id"],))
+        self.assertEqual(self.scan().status_code,200)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
+
+    def test_tag_cooldown_survives_undo_and_reassignment(self):
+        self.assertEqual(self.scan().status_code,200)
+        event=self.read("SELECT * FROM events WHERE kind='scan'")[0]
+        self.assertEqual(self.post("/undo/"+str(event["id"])).status_code,302)
+        self.assertEqual(self.scan().status_code,409)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/restock/1",price="70",tag="jar01").status_code,302)
+        self.assertEqual(self.scan().status_code,409)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE restocked_from=1")[0]["remaining"],20)
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event["id"],))
+        self.assertEqual(self.scan().status_code,200)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE restocked_from=1")[0]["remaining"],19)
 
     def test_phone_receipt_empty_unknown_invalid_and_expiry(self):
         from unittest.mock import patch
@@ -488,6 +524,10 @@ class TrackerTests(unittest.TestCase):
         prior=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
         self.assertEqual(self.post(f"/undo/{prior}").status_code,302)
         self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.45"))
+        # A deliberate undo does not permit the same physical tag to bypass the cooldown.
+        self.assertEqual(self.scan().status_code,409)
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(prior,))
         self.assertEqual(self.scan().status_code,200)
         self.assertEqual(self.lifetime_stats()["lifetime_usage"],Decimal("123.95"))
         # Identical upload and repeated confirmation do not move the cutoff.
@@ -938,6 +978,10 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post(f"/cancel-container/{ident}",confirm="yes").status_code,302)
         self.assertEqual(len(self.read("SELECT id FROM events WHERE product=? AND kind='container_cancelled'",(ident,))),1)
         self.assertEqual(self.post("/add",name="Real new purchase",tag="mistaken",price="60").status_code,302)
+        # The tag can be reused, but only once the ten-second scan cooldown expires.
+        self.assertEqual(self.scan("mistaken").status_code,409)
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE product=? AND kind='scan'",(ident,))
         self.assertEqual(self.scan("mistaken").status_code,200)
 
     def test_cancel_stocked_restock_allows_real_restock_and_preserves_source(self):

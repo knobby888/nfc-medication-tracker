@@ -591,6 +591,7 @@ def edit(ident):
 # Only manual stock deductions can be 1g. NFC scans and legacy records
 # stay at 0.5g; corrections and cancellations are never counted as usage.
 DEDUCTION_SQL = "(delta=-1 AND kind IN ('scan','manual','legacy') OR delta=-2 AND kind='manual')"
+NFC_SCAN_COOLDOWN_SECONDS = 10
 
 def is_deduction(event):
     return ((event["delta"]==-1 and event["kind"] in ("scan","manual","legacy"))
@@ -610,8 +611,16 @@ def deduct(field, value, kind, amount=1, receipt=False):
         p=dict(row)
         if p["remaining"]<=0: return reply("Container empty",409,{"result":"empty","product":p["id"]})
         if p["remaining"]<amount: return reply("Not enough stock for this deduction",409,{"result":"insufficient","product":p["id"]})
-        if c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
-                         AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone():
+        # Keep the existing shared five-second guard for manual deductions.
+        # NFC additionally has a ten-second cooldown for the tag itself, even
+        # if it was reassigned or its last scan was undone. Rejected attempts
+        # never create an event or extend the cooldown.
+        recent_deduction=c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
+                         AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone()
+        recent_tag_scan=kind=="scan" and c.execute("""SELECT 1 FROM events
+            WHERE kind='scan' AND delta=-1 AND (tag_snapshot=? OR (tag_snapshot IS NULL AND product=?))
+            AND time>=datetime('now',?) LIMIT 1""",(value,p["id"],f"-{NFC_SCAN_COOLDOWN_SECONDS} seconds")).fetchone()
+        if recent_deduction or recent_tag_scan:
             return reply("Duplicate ignored",409,{"result":"duplicate","product":p["id"]})
         remaining=p["remaining"]-amount
         c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
@@ -644,7 +653,7 @@ def scan_confirmation(token):
         "unknown":("Unknown tag","This tag is not assigned to a container."),
         "empty":("Container empty","No stock remains in this container."),
         "insufficient":("Insufficient stock","There is not enough remaining stock."),
-        "duplicate":("Duplicate ignored","This tag was recorded recently."),
+        "duplicate":("Duplicate ignored",f"Wait at least {NFC_SCAN_COOLDOWN_SECONDS} seconds between scans of the same tag."),
         "invalid":("Invalid scan","The Shortcut did not send a valid tag name."),
         "reversed":("Scan reversed","This scan was reversed or its container was cancelled."),
         "expired":("Confirmation unavailable","This confirmation has expired or is invalid."),
