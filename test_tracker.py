@@ -319,10 +319,11 @@ class TrackerTests(unittest.TestCase):
             with self.module.db() as c:
                 return self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
         s=summary()
-        self.assertEqual(s["cycle"]["day"],11)
-        self.assertEqual(s["cycle"]["start"],"2030-01-05")
-        self.assertEqual(s["cycle"]["end"],"2030-02-01")
-        self.assertEqual(s["next_cycle_start"],"2030-02-02")
+        self.assertEqual(s["cycle"]["day"],10)
+        self.assertEqual(s["cycle"]["start"],"2030-01-06")
+        self.assertEqual(s["cycle"]["prescription"],"2030-01-05")
+        self.assertEqual(s["cycle"]["end"],"2030-02-02")
+        self.assertEqual(s["next_cycle_start"],"2030-02-03")
         self.assertEqual(s["next_delivery"],"2030-02-03")
         self.assertEqual(s["days_to"],19)
         self.assertEqual(s["cycle_use"],.5)
@@ -332,7 +333,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(len([r for r in s["schedule_reports"] if r["status"]=="Upcoming"]),4)
         r=self.client.get("/?tab=cycles",headers=self.headers)
         self.assertEqual(r.status_code,200,r.text)
-        self.assertIn("Day 11",r.text)
+        self.assertIn("Day 10",r.text)
         self.assertIn("03 Feb 2030",r.text)
         self.assertEqual(self.client.get("/?tab=overview",headers=self.headers).status_code,200)
         self.assertEqual(self.client.get("/?tab=inventory",headers=self.headers).status_code,200)
@@ -341,15 +342,15 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(rows[1]["Expected delivery"],"2030-02-03")
         self.assertEqual(rows[1]["Recorded usage grams"],"")
         self.assertTrue((self.root/"csv"/"prescription_schedule.csv").exists())
-        self.module.local_today=lambda:date(2030,2,1)
-        self.assertEqual(summary()["cycle"]["day"],28)
         self.module.local_today=lambda:date(2030,2,2)
-        self.assertEqual(summary()["cycle"]["day"],1)
+        self.assertEqual(summary()["cycle"]["day"],28)
         self.assertEqual(summary()["days_to"],1)
+        self.module.local_today=lambda:date(2030,2,3)
+        self.assertEqual(summary()["cycle"]["day"],1)
+        self.assertEqual(summary()["days_to"],0)
+        self.assertEqual(summary()["forecast_days"],28)
         self.assertEqual(summary()["cycle_use"],0)
         self.assertIsNone(summary()["cycle"]["allowance_units"])
-        self.module.local_today=lambda:date(2030,2,3)
-        self.assertEqual(summary()["days_to"],0)
         self.module.local_today=lambda:date(2030,2,4)
         self.assertEqual(summary()["next_delivery"],"2030-03-03")
         self.assertEqual(summary()["schedule_reports"][0]["status"],"Previous")
@@ -359,14 +360,71 @@ class TrackerTests(unittest.TestCase):
 
     def test_schedule_calendar_boundary_and_cli_config(self):
         from datetime import date
-        self.module.local_today=lambda:date(2032,2,29)
+        self.module.local_today=lambda:date(2032,3,1)
         self.assertEqual(self.module.save_schedule_start("2032-02-02"),"2032-02-02")
         with self.module.db() as c:
             s=self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
         self.assertEqual(s["cycle"]["day"],28)
-        self.assertEqual(s["next_cycle_start"],"2032-03-01")
+        self.assertEqual(s["next_cycle_start"],"2032-03-02")
         self.assertEqual(s["next_delivery"],"2032-03-02")
         self.module.maintain()
         self.assertTrue((self.root/"csv"/"prescription_schedule.csv").exists())
+
+    def test_delivery_cycle_stats_finance_and_chart_boundary(self):
+        from datetime import date
+        self.module.local_today=lambda:date(2030,2,3)
+        self.module.save_schedule_start("2030-01-05")
+        # The day before first delivery is outside the new schedule; the final day
+        # before the second delivery is in cycle one, even though the month changed.
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time='2030-01-05 12:00:00' WHERE id=1")
+            for when in ("2030-01-06 12:00:00","2030-02-01 12:00:00","2030-02-02 23:59:59","2030-02-03 00:00:00","2030-02-04 12:00:00"):
+                c.execute("INSERT INTO events(product,delta,kind,time,cost) VALUES(1,-1,'scan',?,4)",(when,))
+        self.assertEqual(self.post("/add",name="First cycle purchase",price="60",purchased="2030-02-02").status_code,302)
+        self.assertEqual(self.post("/add",name="New cycle purchase",price="70",purchased="2030-02-03").status_code,302)
+        self.assertEqual(self.post("/expense",date="2030-02-02",category="Other",description="Previous expense",amount="5").status_code,302)
+        self.assertEqual(self.post("/expense",date="2030-02-03",category="Other",description="Current expense",amount="7").status_code,302)
+        with self.module.db() as c:
+            s=self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
+        previous,current=s["schedule_reports"][:2]
+        self.assertEqual((previous["start"],previous["end"]),("2030-01-06","2030-02-02"))
+        self.assertEqual((previous["used"],previous["usage_cost"],previous["total_spend"]),(1.5,12,65))
+        self.assertEqual((current["day"],current["used"],current["usage_cost"],current["total_spend"]),(1,.5,4,77))
+        self.assertEqual(s["week"],.5)
+        self.assertEqual(s["average"],.5)
+        self.assertEqual(s["daily_cost"],4)
+        self.assertEqual(s["all_use"],2.5)
+        self.assertEqual(s["cycle_average"],60)
+        self.assertEqual(s["next_cycle_start"],"2030-03-03")
+        overview=self.client.get("/",headers=self.headers)
+        self.assertEqual(overview.status_code,200,overview.text)
+        self.assertIn("This delivery cycle",overview.text)
+        self.assertNotIn("This calendar month",overview.text)
+        self.assertIn("Since delivery 03 Feb 2030",overview.text)
+        self.assertEqual(overview.text.count('class="chartcol"'),1)
+        finance=self.client.get("/?tab=finance",headers=self.headers)
+        self.assertEqual(finance.status_code,200,finance.text)
+        self.assertIn("28-day delivery cycle reports",finance.text)
+        self.assertIn("£77.00",finance.text)
+        self.assertNotIn("This month total spend",finance.text)
+        rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/prescription_schedule.csv",headers=self.headers).data.decode("utf-8-sig"))))
+        self.assertEqual(rows[0]["Total spend GBP"],"65.00")
+        self.assertEqual(rows[1]["Total spend GBP"],"77.00")
+        self.assertEqual(rows[1]["Prescription date"],"2030-02-02")
+        self.assertEqual(rows[2]["Total spend GBP"],"")
+        self.assertEqual(self.client.get("/csv/monthly_reports.csv",headers=self.headers).status_code,200)
+
+    def test_before_first_delivery(self):
+        from datetime import date
+        self.module.local_today=lambda:date(2030,1,5)
+        self.module.save_schedule_start("2030-01-05")
+        with self.module.db() as c:
+            s=self.module.summarize(self.module.dataset(c),schedule=self.module.schedule_start(c))
+        self.assertIsNone(s["cycle"])
+        self.assertEqual(s["days_to"],1)
+        self.assertEqual(s["next_delivery"],"2030-01-06")
+        self.assertEqual(s["average"],0)
+        for tab in ("overview","cycles","finance"):
+            self.assertEqual(self.client.get("/?tab="+tab,headers=self.headers).status_code,200)
 
 if __name__=="__main__": unittest.main()
