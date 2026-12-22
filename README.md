@@ -131,3 +131,11 @@ On Finances, click **This cycle medication purchases** to jump to the individual
 Current finance tiles and charts focus on medication purchases and usage value. The additional expense entry form and duplicate combined-spending tile have been removed. Previously recorded non-medication expenses remain in historical records and the existing CSV files, including `current_cycle_spending.csv`, without changing medication purchase totals.
 
 The Overview inventory hero includes six compact live tiles for remaining stock value, cycle medication purchases, daily recorded cost, cycle usage value, recorded today, and used this cycle. The purchase tile links directly to the medication purchase breakdown.
+
+### Wall-mounted iPad kiosk
+
+Open **NFC & backups → iPad kiosk display**. Preview the authenticated `/kiosk` page, or choose Create kiosk link and copy the private URL into a supported webpage screensaver or browser on a trusted local network. A read-only link uses a separately generated random key, not the admin password or scan key. It grants only kiosk HTML and its read-only JSON status endpoint; disabling or regenerating the link revokes the previous key. Never share the link outside the trusted network. Existing HTTP connections are local and not encrypted. No third-party services or assets are used. The optional summary-only URL hides product names and prices on screen; it is a display preference, not a separate permission boundary. The display automatically refreshes every five seconds, uses a UK clock and delivery countdown, and indicates lost connectivity; the hosting iPad/browser controls whether it stays awake. It doesn't control HomeKit or change iPadOS screensaver behavior.
+
+### Correcting an incorrectly dated purchase
+
+Use **Correct date** beside a purchase in the current cycle medication breakdown. Enter its true purchase date or clear the field if the date is unknown. Dated reports immediately recalculate from the new date while the purchase amount, current stock, scan history, and lifetime totals remain unchanged. A date correction is recorded in the transaction ledger; it doesn't cancel a genuine older purchase.

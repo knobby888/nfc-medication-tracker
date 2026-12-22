@@ -79,3 +79,33 @@ console.log("Live clock and fractional forecast tests passed.");
   input.value="";filter();assert.deepEqual(links.map(link=>link.hidden),[false,false,false]);assert.equal(empty.hidden,true);
   console.log("Product index search and clear tests passed.");
 }
+
+// Read-only kiosk refresh, UK delivery countdown and link revocation.
+(async()=>{
+  const {countdown}=require("./static/kiosk.js");
+  const target=Date.parse("2027-01-09T00:00:00Z");
+  assert.equal(countdown(target,target-86400000-3661000).days,"1d");
+  assert.equal(countdown(target,target-86400000-3661000).time,"01h 01m 01s");
+  assert.equal(countdown(null,0).time,"No schedule");
+  const vm=require("node:vm"),fs=require("node:fs"),path=require("node:path");
+  let ms=0,calls=0;const intervals=new Map();
+  const initial={now_ms:target-86400000,target_ms:target,remaining:9.5, stock_count:1, cycle_day:28,today_use:.5,cycle_use:10,summary_only:true};
+  const node=()=>({textContent:"",dataset:{},hidden:false});
+  const nodes=Object.fromEntries(["remaining","stock-count","today-use","cycle-use","cycle-day","cycle-progress","local-time","local-date","delivery-days","delivery-time","delivery-date","connection-status","status-dot"].map(id=>[id,node()]));
+  nodes["kiosk-boot"]={textContent:JSON.stringify(initial),dataset:{statusUrl:"/kiosk/synthetic/status?summary=1"}};
+  const sections=[node(),node()];
+  const document={hidden:false,getElementById:id=>nodes[id]||null,querySelectorAll:()=>sections,addEventListener:()=>{}};
+  const context={document,performance:{now:()=>ms},setInterval:(fn,delay)=>intervals.set(delay,fn),fetch:async()=>{
+    calls++;return calls===1?{ok:true,json:async()=>({...initial,remaining:9})}:{ok:false,status:404};
+  }};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"static","kiosk.js"),"utf8"),context);
+  await new Promise(setImmediate);
+  assert.equal(nodes.remaining.textContent,"9g");
+  assert.equal(nodes["delivery-days"].textContent,"1d");
+  assert.equal(nodes["status-dot"].dataset.stale,"false");
+  ms=1000;intervals.get(1000)();assert.equal(nodes["delivery-time"].textContent,"23h 59m 59s");
+  await intervals.get(5000)();
+  assert.equal(sections.every(n=>n.hidden),true);
+  assert.equal(nodes["status-dot"].dataset.stale,"true");
+  console.log("Kiosk live refresh, countdown and revoked-link tests passed.");
+})().catch(e=>{console.error(e);process.exitCode=1;});

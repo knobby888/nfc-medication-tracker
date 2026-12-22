@@ -1,5 +1,5 @@
 """Local flower inventory. Weights are integer half-gram units; timestamps are UTC."""
-import csv, io, os, sqlite3, hmac, hashlib, math, tempfile, time, fcntl, logging, json, re, zipfile
+import csv, io, os, sqlite3, hmac, hashlib, math, secrets, tempfile, time, fcntl, logging, json, re, zipfile
 from collections import defaultdict
 from contextlib import contextmanager, closing
 from datetime import date, datetime, timedelta, timezone
@@ -111,8 +111,21 @@ migrate()
 def same(a,b):
     return hmac.compare_digest((a or "").encode(), b.encode())
 
+def kiosk_secret(c):
+    row=c.execute("SELECT value FROM settings WHERE key='kiosk_read_key'").fetchone()
+    return row["value"] if row else None
+
 @app.before_request
 def authenticate():
+    # Only these two files contain public presentation code, never inventory data.
+    if request.endpoint=="static" and request.view_args.get("filename") in ("kiosk.css","kiosk.js"):
+        return
+    # A dedicated, revocable key authorizes precisely two read-only kiosk endpoints.
+    if request.endpoint in ("kiosk_view","kiosk_data") and request.view_args.get("token") is not None:
+        token=request.view_args["token"]
+        with db() as c: saved=kiosk_secret(c)
+        if not saved or not same(token,saved): abort(404,"Kiosk link unavailable")
+        return
     if request.endpoint == "scan":
         if not same(request.headers.get("X-Scan-Key"), KEY): abort(403)
     else:
@@ -548,6 +561,22 @@ def historical_purchases_confirm():
     except RuntimeError as e: abort(409,str(e))
     flash("Lifetime medication purchase total saved." if changed else "Purchase baseline already saved; original cutoff preserved.")
     return redirect(url_for("home",tab="overview")+"#lifetime")
+
+@app.route("/purchase-date/<int:ident>",methods=["GET","POST"])
+def purchase_date(ident):
+    with db(request.method=="POST") as c:
+        p=get_product(c,ident,False)
+        if p["import_opening"]: abort(409,"Spreadsheet opening stock is not a registered purchase")
+        if request.method=="GET":
+            return render_template("purchase_date.html",p=p,today=local_today().isoformat(),csrf=CSRF)
+        if "purchased" not in request.form: abort(400,"Supply the purchase date or explicitly leave it blank")
+        purchased=form_date("purchased",True)
+        if purchased and purchased>local_today().isoformat(): abort(400,"Purchase date cannot be in the future")
+        if purchased!=p["purchased"]:
+            c.execute("UPDATE products SET purchased=? WHERE id=?",(purchased,ident))
+            record(c,p,"metadata",0,p["remaining"],p["remaining"],detail=f"Purchase date corrected: {p['purchased'] or 'unspecified'} to {purchased or 'unspecified'}")
+    flash("Purchase date saved. Cycle totals recalculated; stock, usage and lifetime purchase value are unchanged.")
+    return redirect(url_for("home",tab="finance",_anchor="cycle-medication-purchases"))
 
 @app.post("/edit/<int:ident>")
 def edit(ident):
@@ -1176,6 +1205,54 @@ def live_status():
     instant=now()
     return jsonify(revision=revision,today=instant.astimezone(TZ).date().isoformat(),now_ms=int(instant.timestamp()*1000))
 
+@app.post("/kiosk/settings")
+def kiosk_settings():
+    action=request.form.get("action")
+    if action not in ("enable","rotate","disable"): abort(400,"Invalid kiosk action")
+    with db(True) as c:
+        old=kiosk_secret(c)
+        if action=="disable":
+            c.execute("DELETE FROM settings WHERE key='kiosk_read_key'")
+            flash("Read-only kiosk link disabled.")
+        elif action=="rotate" or not old:
+            c.execute("INSERT INTO settings(key,value) VALUES('kiosk_read_key',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(secrets.token_urlsafe(32),))
+            flash("New private read-only kiosk link created. Any previous link is invalid.")
+        else: flash("Kiosk link already enabled.")
+    return redirect(url_for("home",tab="settings",_anchor="kiosk-setup"))
+
+def kiosk_snapshot(summary_only):
+    """Explicit allowlist of wall-display values; never send tags, keys or raw ledger rows."""
+    with db() as c:
+        data=dataset(c)
+        schedule=schedule_start(c)
+    s=summarize(data,schedule=schedule)
+    clock=live_clock(s,"")
+    v=live_values(clock,clock["now_ms"])
+    cycle=s["cycle"] if schedule else None
+    stocked=sorted((p for p in data[0] if not p["archived"] and p["remaining"]>0),key=lambda p:(p["remaining"],product_key(p["name"]),p["id"]))
+    result=dict(now_ms=clock["now_ms"],target_ms=clock["target_ms"],target_date=clock["target_date"],
+        cycle_day=cycle["day"] if cycle else None,remaining=s["remaining"],stock_count=len(stocked),
+        today_use=s["today_use"],cycle_use=s["cycle_use"] if cycle else None,summary_only=summary_only)
+    if not summary_only:
+        result.update(stock_value=s["value"],daily_cost=v["daily_cost"],cycle_purchases=cycle["purchase_cost"] if cycle else None,
+            jars=[dict(name=p["name"],remaining=p["remaining"]/2,capacity=p["start_units"]/2) for p in stocked[:6]],
+            more_jars=max(0,len(stocked)-6))
+    return result
+
+@app.get("/kiosk")
+@app.get("/kiosk/<token>")
+def kiosk_view(token=None):
+    summary_only=request.args.get("summary")=="1"
+    snapshot=kiosk_snapshot(summary_only)
+    response=Response(render_template("kiosk.html",snapshot=snapshot,status_url=url_for("kiosk_data",token=token,summary=1 if summary_only else 0)),mimetype="text/html")
+    response.headers["Content-Security-Policy"]="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    return response
+
+@app.get("/kiosk/status")
+@app.get("/kiosk/<token>/status")
+def kiosk_data(token=None):
+    return jsonify(kiosk_snapshot(request.args.get("summary")=="1"))
+
 @app.get("/")
 def home():
     tab=request.args.get("tab","overview")
@@ -1189,6 +1266,7 @@ def home():
         old_allowance=c.execute("SELECT value FROM settings WHERE key='allowance'").fetchone()
         revision=live_revision(c)
         tags=tag_pool(c) if tab in ("inventory","settings") else []
+        kiosk_key=kiosk_secret(c) if tab=="settings" else None
     products,events,cycles,expenses=data; s=summarize(data,history[0] if history else None,schedule,purchase_history[0] if purchase_history else None)
     clock=live_clock(s,revision)
     s.update(live_values(clock,clock["now_ms"]))
@@ -1222,7 +1300,7 @@ def home():
     tiles=container_tiles(products)
     return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=tiles,product_links=product_jump_links(tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
-        suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,
+        suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,kiosk_key=kiosk_key,
         scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_purchases.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
         legacy_allowance=old_allowance["value"] if old_allowance else None,clock=clock,countdown=countdown)
 
