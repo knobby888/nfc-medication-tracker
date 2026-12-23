@@ -295,6 +295,44 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.client.post(third+"bad",data={"decision":"confirm"}).status_code,404)
         self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
 
+    def test_phone_status_poll_read_only_and_reports_terminal_outcomes(self):
+        from urllib.parse import urlsplit
+        def begin(tag="jar01"):
+            return urlsplit(self.client.post("/scan?display=1",json={"tag":tag},headers=self.scanheaders).text).path
+        path=begin()
+        for _ in range(5):
+            response=self.client.get(path+"/status")
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.mimetype,"text/plain")
+            self.assertEqual(response.text,"pending")
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+        self.assertIn(self.client.post(path+"/status",data={"decision":"confirm"}).status_code,(403,405))
+        self.assertEqual(self.client.post(path+"/status",data={"decision":"confirm","csrf":self.module.CSRF}).status_code,405)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        self.assertEqual(self.client.post(path,data={"decision":"confirm"}).status_code,303)
+        for _ in range(5):
+            self.assertEqual(self.client.get(path+"/status").text,"recorded")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+        self.assertEqual(self.client.get(begin()+"/status").text,"rejected")
+        event=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{event}").status_code,302)
+        self.assertEqual(self.client.get(path+"/status").text,"rejected")
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event,))
+        second=begin()
+        self.assertEqual(self.client.post(second,data={"decision":"cancel"}).status_code,303)
+        self.assertEqual(self.client.get(second+"/status").text,"cancelled")
+        self.assertEqual(self.client.get(begin("missing")+"/status").text,"rejected")
+        self.assertEqual(self.client.get("/scan/confirmation/tampered-token/status").text,"rejected")
+        third=begin()
+        with self.module.db(True) as c:
+            c.execute("UPDATE pending_scans SET created=created-601 WHERE outcome IS NULL")
+        self.assertEqual(self.client.get(third+"/status").text,"rejected")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+
     def test_pending_scan_cannot_apply_to_reassigned_tag(self):
         token=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
         self.assertEqual(self.post("/correct/1",grams="0").status_code,302)

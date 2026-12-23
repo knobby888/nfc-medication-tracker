@@ -718,8 +718,14 @@ def commit_pending_scan(payload,decision):
                 outcome=result["_receipt"]
         c.execute("UPDATE pending_scans SET outcome=? WHERE nonce=?",(json.dumps(outcome),row["nonce"]))
 
+@app.get("/scan/confirmation/<token>/status")
+def scan_confirmation_status(token):
+    # The phone may poll this capability after opening Safari. Read only;
+    # no stock deduction, pending decision or cooldown is changed.
+    return scan_confirmation(token,status_only=True)
+
 @app.route("/scan/confirmation/<token>",methods=["GET","POST"])
-def scan_confirmation(token):
+def scan_confirmation(token,status_only=False):
     error_messages={
         "unknown":("Unknown tag","This tag is not assigned to a container."),
         "empty":("Container empty","No stock remains in this container."),
@@ -778,6 +784,9 @@ def scan_confirmation(token):
         elif result!="pending" and result not in error_messages: result="expired"
     except (KeyError,TypeError,ValueError):
         result="expired"
+    if status_only:
+        state="recorded" if receipt else "pending" if pending else "cancelled" if result=="cancelled" else "rejected"
+        return Response(state,mimetype="text/plain")
     heading,description=error_messages.get(result,("Confirm scan","Nothing has been recorded yet.") if pending else ("Scan recorded","Stock deduction saved."))
     response=app.make_response((render_template("scan_confirmation.html",receipt=receipt,pending=pending,name=name,heading=heading,description=description),
         404 if result=="expired" else 200))
