@@ -33,6 +33,101 @@ class TrackerTests(unittest.TestCase):
     def read(self,sql,args=()):
         with self.module.db() as c: return [dict(r) for r in c.execute(sql,args)]
 
+    def test_history_undo_correction_and_redo_preserve_usage_and_totals(self):
+        self.assertEqual(self.scan().status_code,200)
+        scan=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
+        self.assertEqual(self.post("/correct/1",grams="4").status_code,302)
+        correction=self.read("SELECT id FROM events WHERE kind='correction'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{scan}").status_code,409)
+        page=self.client.get("/?tab=history").text
+        self.assertIn(f'action="/undo/{correction}"',page)
+        self.assertIn("Undo that correction first",page)
+        self.assertEqual(self.post(f"/undo/{correction}").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+        self.assertEqual(self.read("SELECT undone FROM events WHERE id=?",(correction,))[0]["undone"],1)
+        reversal=self.read("SELECT id FROM events WHERE reverses=?",(correction,))[0]["id"]
+        self.assertIn(">Redo</button>",self.client.get("/?tab=history").text)
+        self.assertEqual(self.post(f"/undo/{reversal}").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],8)
+        self.assertEqual(self.read("SELECT undone FROM events WHERE id=?",(correction,))[0]["undone"],0)
+        self.assertEqual(self.post(f"/undo/{reversal}").status_code,409)
+        # Undoing the redo restores the earlier balance, then the original scan can be undone.
+        redo=self.read("SELECT id FROM events WHERE reverses=?",(reversal,))[0]["id"]
+        self.assertEqual(self.post(f"/undo/{redo}").status_code,302)
+        self.assertEqual(self.post(f"/undo/{scan}").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.read("SELECT undone FROM events WHERE id=?",(scan,))[0]["undone"],1)
+
+    def test_history_undo_linked_restock_and_redo(self):
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/add",name="Other",tag="jar02",price="60").status_code,302)
+        other=self.read("SELECT id FROM products WHERE tag='jar02'")[0]["id"]
+        self.assertEqual(self.post(f"/correct/{other}",grams="0").status_code,302)
+        before=self.read("SELECT * FROM products ORDER BY id")
+        self.assertEqual(self.post("/restock/1",tag="jar02",price="95").status_code,302)
+        purchase=self.read("SELECT * FROM products WHERE restocked_from=1")[0]
+        event=self.read("SELECT * FROM events WHERE product=? AND kind='registered'",(purchase["id"],))[0]
+        related=self.read("SELECT * FROM events WHERE action_id=?",(event["action_id"],))
+        self.assertEqual(len(related),3)
+        history=self.client.get("/?tab=history").text
+        self.assertIn("Reverse all 3 linked transactions",history)
+        self.assertEqual(self.post(f"/undo/{event['id']}").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM products WHERE cancelled=0 ORDER BY id"),before)
+        self.assertEqual(self.read("SELECT cancelled,remaining,tag FROM products WHERE id=?",(purchase["id"],))[0],{"cancelled":1,"remaining":0,"tag":None})
+        self.assertEqual(self.post(f"/undo/{related[0]['id']}").status_code,409)
+        reverse=self.read("SELECT id FROM events WHERE reverses=? AND product=?",(event["id"],purchase["id"]))[0]["id"]
+        self.assertEqual(self.post(f"/undo/{reverse}").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM products WHERE id=?",(purchase["id"],))[0],purchase)
+        self.assertEqual(self.read("SELECT tag FROM products WHERE id=?",(other,))[0]["tag"],None)
+
+    def test_history_undo_metadata_tag_release_and_cancel_conflicts(self):
+        before=self.read("SELECT * FROM products WHERE id=1")[0]
+        self.assertEqual(self.post("/edit/1",name="Changed",price="44",notes="Test details",rating="3",purchased=self.module.local_today().isoformat()).status_code,302)
+        edit=self.read("SELECT id FROM events WHERE kind='metadata'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{edit}").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM products WHERE id=1")[0],before)
+        self.assertEqual(self.post("/tags/reset",confirm="yes").status_code,302)
+        release=self.read("SELECT id FROM events WHERE kind='tag_released'")[0]["id"]
+        self.assertEqual(self.post("/add",name="Test other",tag="jar01",price="50").status_code,302)
+        other=self.read("SELECT id FROM products WHERE tag='jar01'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{release}").status_code,409)
+        self.assertEqual(self.post(f"/cancel-container/{other}",confirm="yes").status_code,302)
+        cancelled=self.read("SELECT id FROM events WHERE product=? AND kind='container_cancelled'",(other,))[0]["id"]
+        self.assertEqual(self.post(f"/undo/{release}").status_code,302)
+        self.assertEqual(self.read("SELECT * FROM products WHERE id=1")[0],before)
+        self.assertEqual(self.post(f"/undo/{cancelled}").status_code,409) # tag now owned by jar 1
+        self.assertEqual(self.read("SELECT cancelled FROM products WHERE id=?",(other,))[0]["cancelled"],1)
+
+    def test_older_records_show_safe_undo_or_explicit_reason(self):
+        self.assertEqual(self.post("/correct/1",grams="4").status_code,302)
+        correction=self.read("SELECT id FROM events WHERE kind='correction'")[0]["id"]
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET action_id=NULL WHERE id=?",(correction,))
+        self.assertEqual(self.post(f"/undo/{correction}").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.post("/edit/1",name="Older edit",price="80").status_code,302)
+        edit=self.read("SELECT id FROM events WHERE kind='metadata'")[0]["id"]
+        with self.module.db(True) as c: c.execute("UPDATE events SET action_id=NULL WHERE id=?",(edit,))
+        self.assertEqual(self.post(f"/undo/{edit}").status_code,302)
+        self.assertEqual(self.read("SELECT name FROM products WHERE id=1")[0]["name"],"Legacy flower")
+        self.assertEqual(self.post("/edit/1",name="Legacy flower",price="80",notes="Older note").status_code,302)
+        edit=self.read("SELECT id FROM events WHERE kind='metadata' ORDER BY id DESC")[0]["id"]
+        with self.module.db(True) as c: c.execute("UPDATE events SET action_id=NULL WHERE id=?",(edit,))
+        self.assertEqual(self.post(f"/undo/{edit}").status_code,409)
+        self.assertIn("This older edit did not save its previous details",self.client.get("/?tab=history").text)
+
+    def test_concurrent_history_undo_only_once(self):
+        self.assertEqual(self.post("/correct/1",grams="4").status_code,302)
+        event=self.read("SELECT id FROM events WHERE kind='correction'")[0]["id"]
+        def worker(_):
+            with self.module.app.test_client() as client:
+                return client.post(f"/undo/{event}",data={"csrf":self.module.CSRF}).status_code
+        with ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(worker,range(4)))
+        self.assertEqual(results.count(302),1)
+        self.assertEqual(results.count(409),3)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(len(self.read("SELECT id FROM events WHERE reverses=?",(event,))),1)
+
     def test_migration_and_legacy(self):
         self.assertTrue((self.root/"pre-analytics.db").exists())
         with sqlite3.connect(self.root/"pre-analytics.db") as c:
@@ -74,9 +169,19 @@ class TrackerTests(unittest.TestCase):
         self.assertNotIn("scan-test",link)
         path=urlsplit(link).path
         payload=self.module.scan_receipt_serializer().loads(path.rsplit("/",1)[1])
-        self.assertEqual(set(payload),{"result","event"})
-        self.assertEqual(payload["result"],"recorded")
-        event_id=payload["event"]
+        self.assertEqual(set(payload),{"result","nonce"})
+        self.assertEqual(payload["result"],"pending")
+        for _ in range(3):
+            preview=self.client.get(path)
+            self.assertIn('class="pending"',preview.text)
+            self.assertIn("Confirm −0.5g",preview.text)
+            self.assertIn("Not yet recorded",preview.text)
+            self.assertNotIn(self.module.CSRF,preview.text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        self.assertEqual(self.client.post(path,data={"decision":"confirm"}).status_code,303)
+        event_id=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
+        self.assertEqual(self.client.post(path,data={"decision":"confirm"}).status_code,303)
         # The receipt is based on the exact committed event and does not mutate stock.
         for _ in range(3):
             page=self.client.get(path)
@@ -102,6 +207,8 @@ class TrackerTests(unittest.TestCase):
         with self.module.db(True) as c:
             c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event_id,))
         second=self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders)
+        self.assertIn('class="pending"',self.client.get(second.text).text)
+        self.assertEqual(self.client.post(second.text,data={"decision":"confirm"}).status_code,303)
         self.assertIn("8.5g",self.client.get(second.text).text)
         self.assertIn("9g",self.client.get(path).text)
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
@@ -145,6 +252,57 @@ class TrackerTests(unittest.TestCase):
             c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event["id"],))
         self.assertEqual(self.scan().status_code,200)
         self.assertEqual(self.read("SELECT remaining FROM products WHERE restocked_from=1")[0]["remaining"],19)
+
+    def test_pending_phone_scan_cancel_reuse_atomic_confirmation_and_expiry(self):
+        from urllib.parse import urlsplit
+        url="/scan?display=1"
+        def pending():
+            return urlsplit(self.client.post(url,json={"tag":"jar01"},headers=self.scanheaders).text).path
+        first=pending()
+        repeated=pending()
+        decode=lambda path:self.module.scan_receipt_serializer().loads(path.rsplit("/",1)[1])
+        self.assertEqual(decode(first),decode(repeated))
+        self.assertEqual(self.client.get(first+"?decision=confirm").status_code,200)
+        self.assertEqual(self.client.post(first,data={}).status_code,400)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.client.post(first,data={"decision":"cancel"}).status_code,303)
+        self.assertIn("Scan cancelled",self.client.get(first).text)
+        self.assertEqual(self.client.post(first,data={"decision":"confirm"}).status_code,303)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        second=pending()
+        self.assertNotEqual(first,second)
+        def worker(_):
+            with self.module.app.test_client() as client:
+                return client.post(second,data={"decision":"confirm"}).status_code
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(worker,range(4))),[303]*4)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
+        event=self.read("SELECT id FROM events WHERE kind='scan'")[0]["id"]
+        self.assertEqual(self.post(f"/undo/{event}").status_code,302)
+        # Old consumed links cannot deduct again after the cooldown or undo.
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-11 seconds') WHERE id=?",(event,))
+        self.assertEqual(self.client.post(second,data={"decision":"confirm"}).status_code,303)
+        self.assertIn("Scan reversed",self.client.get(second).text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        third=pending()
+        self.assertIn('class="pending"',self.client.get(third).text)
+        with self.module.db(True) as c:
+            c.execute("UPDATE pending_scans SET created=created-601 WHERE outcome IS NULL")
+        self.assertEqual(self.client.get(third).status_code,404)
+        self.assertEqual(self.client.post(third,data={"decision":"confirm"}).status_code,404)
+        self.assertEqual(self.client.post(third+"bad",data={"decision":"confirm"}).status_code,404)
+        self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
+
+    def test_pending_scan_cannot_apply_to_reassigned_tag(self):
+        token=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        self.assertEqual(self.post("/correct/1",grams="0").status_code,302)
+        self.assertEqual(self.post("/restock/1",tag="jar01",price="70").status_code,302)
+        self.assertEqual(self.client.post(token,data={"decision":"confirm"}).status_code,303)
+        self.assertIn("Tag changed",self.client.get(token).text)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE tag='jar01'")[0]["remaining"],20)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
 
     def test_phone_receipt_empty_unknown_invalid_and_expiry(self):
         from unittest.mock import patch

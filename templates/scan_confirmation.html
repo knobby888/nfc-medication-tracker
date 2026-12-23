@@ -1,15 +1,29 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="{{'#155b3b' if receipt else '#583719'}}"><meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="{{'#155b3b' if receipt else '#1c435e' if pending else '#583719'}}"><meta name="robots" content="noindex,nofollow">
 <title>{{heading}} · Flower Ledger</title>
 <link rel="stylesheet" href="{{url_for('static',filename='scan_confirmation.css')}}">
 </head>
-<body class="{{'confirmed' if receipt else 'not-recorded'}}">
+<body class="{{'confirmed' if receipt else 'pending' if pending else 'not-recorded'}}">
 <main class="receipt" aria-labelledby="scan-heading">
-<div class="confirmation-icon" aria-hidden="true">{{'✓' if receipt else '!'}}</div>
+<div class="confirmation-icon" aria-hidden="true">{{'✓' if receipt else '?' if pending else '!'}}</div>
 <h1 id="scan-heading">{{heading}}</h1>
-{% if receipt %}
+{% if pending %}
+<h2 class="product">{{pending.name}}</h2>
+<p class="deduction">−0.5g</p>
+<p class="muted">Not yet recorded</p>
+<section class="balance-card" aria-label="Stock before confirmation">
+<span>Current stock</span><strong>{{pending.remaining|g}} <small>/ {{pending.capacity|g}}</small></strong>
+<progress value="{{pending.remaining}}" max="{{pending.capacity}}" aria-label="Current stock"></progress>
+<div class="values"><div><span>After confirmation</span><b>{{pending.after|g}}</b></div><div><span>Recorded cost</span><b>{{pending.cost|gbp}}</b></div></div>
+</section>
+<p class="meta">{{pending.tag}}</p>
+<form class="scan-decisions" method="post">
+<button class="done confirm" type="submit" name="decision" value="confirm">Confirm −0.5g</button>
+<button class="done" type="submit" name="decision" value="cancel">Cancel — no stock deducted</button>
+</form>
+{% elif receipt %}
 <h2 class="product">{{receipt.name}}</h2>
 <p class="deduction">−{{receipt.deducted|g}}</p>
 <p class="muted">Recorded from this container</p>
@@ -25,6 +39,6 @@
 <p class="description">{{description}}</p>
 <p class="no-deduction">{{"Check Transactions before scanning again." if heading=="Confirmation unavailable" else "No additional stock was deducted."}}</p>
 {% endif %}
-<a class="done" href="{{url_for('home',tab='overview')}}">Open Overview</a>
+{% if not pending %}<a class="done" href="{{url_for('home',tab='overview')}}">Open Overview</a>{% endif %}
 </main>
 </body></html>

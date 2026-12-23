@@ -24,3 +24,5 @@ progress::-webkit-progress-bar{background:#2c4d39;border-radius:10px}progress::-
 .description{font-size:17px;color:var(--muted);line-height:1.45;margin:12px 0 4px;max-width:360px}.no-deduction{font-weight:650;margin:4px 0 12px}
 @media(max-height:650px){.receipt{gap:5px}.confirmation-icon{width:64px;height:64px;font-size:39px;margin-bottom:4px}.balance-card{padding:14px;margin-top:6px}.deduction{font-size:57px}.values{margin-top:10px;padding-top:9px}}
 @media(prefers-reduced-motion:reduce){body.confirmed{animation:none}}
+
+body.pending{--ink:#f0f8ff;--muted:#b9d8ed;--accent:#a9d9fb;--surface:#142e43;--border:#416582;background:#1c435e}.scan-decisions{width:100%;margin-top:8px}.scan-decisions button{font:inherit;font-weight:650;cursor:pointer}.scan-decisions .confirm{background:#a1f4bc;color:#102f23;border-color:#a1f4bc;min-height:60px;font-size:20px}

@@ -32,14 +32,36 @@ def local_today():
 def event_day(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00")).replace(tzinfo=timezone.utc).astimezone(TZ).date()
 
+def product_states(c):
+    return {r["id"]:dict(r) for r in c.execute("SELECT * FROM products")}
+
 @contextmanager
-def db(write=False):
+def ledger_action(c):
+    """Capture reversible atomic changes. No product/history rows are deleted."""
+    before=product_states(c)
+    flags={r["id"]:r["undone"] for r in c.execute("SELECT id,undone FROM events")}
+    last=max(flags,default=0)
+    yield
+    rows=c.execute("SELECT id,product FROM events WHERE id>? ORDER BY id",(last,)).fetchall()
+    if not rows: return
+    after=product_states(c)
+    ids={r["product"] for r in rows}|{i for i in before.keys()|after.keys() if before.get(i)!=after.get(i)}
+    changed_flags={r["id"]:[flags[r["id"]],r["undone"]] for r in c.execute("SELECT id,undone FROM events WHERE id<=?",(last,))
+                   if r["id"] in flags and flags[r["id"]]!=r["undone"]}
+    action=c.execute("INSERT INTO ledger_actions(before_json,after_json,flags_json) VALUES(?,?,?)",
+                     (json.dumps({i:before.get(i) for i in ids}),json.dumps({i:after.get(i) for i in ids}),json.dumps(changed_flags))).lastrowid
+    c.execute("UPDATE events SET action_id=? WHERE id>?",(action,last))
+
+@contextmanager
+def db(write=False,track=False):
     with closing(sqlite3.connect(DB, timeout=30)) as c:
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         with c:
             c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield c
+            if write and track:
+                with ledger_action(c): yield c
+            else: yield c
 
 @contextmanager
 def maintenance_lock():
@@ -77,7 +99,7 @@ def migrate():
                 "events": {"kind":"TEXT DEFAULT 'legacy'", "cost":"REAL", "before_units":"INTEGER", "after_units":"INTEGER",
                            "product_name":"TEXT", "tag_snapshot":"TEXT", "price_snapshot":"REAL", "manufacturer_snapshot":"TEXT",
                            "thc_snapshot":"TEXT", "cbd_snapshot":"TEXT", "batch_snapshot":"TEXT", "reverses":"INTEGER",
-                           "start_snapshot":"INTEGER", "cycle_snapshot":"INTEGER", "detail":"TEXT DEFAULT ''"},
+                           "start_snapshot":"INTEGER", "cycle_snapshot":"INTEGER", "detail":"TEXT DEFAULT ''", "action_id":"INTEGER"},
             }
             for table, columns in additions.items():
                 existing = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
@@ -86,6 +108,12 @@ def migrate():
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             c.execute("CREATE TABLE IF NOT EXISTS cycles(id INTEGER PRIMARY KEY,start TEXT NOT NULL,end TEXT NOT NULL,delivery TEXT NOT NULL,allowance_units INTEGER,notes TEXT DEFAULT '')")
             c.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,date TEXT NOT NULL,category TEXT NOT NULL,description TEXT NOT NULL,pence INTEGER NOT NULL)")
+            c.execute("CREATE TABLE IF NOT EXISTS ledger_actions(id INTEGER PRIMARY KEY,before_json TEXT NOT NULL,after_json TEXT NOT NULL,flags_json TEXT NOT NULL)")
+            c.execute("CREATE INDEX IF NOT EXISTS events_action_id ON events(action_id)")
+            c.execute("""CREATE TABLE IF NOT EXISTS pending_scans(
+                nonce TEXT PRIMARY KEY, product INTEGER NOT NULL, tag TEXT NOT NULL,
+                created INTEGER NOT NULL, outcome TEXT)""")
+            c.execute("CREATE INDEX IF NOT EXISTS pending_scan_tag ON pending_scans(tag,created)")
             c.execute("""CREATE TABLE IF NOT EXISTS historical_usage_imports(
                 id INTEGER PRIMARY KEY, total_grams TEXT NOT NULL, source TEXT NOT NULL,
                 imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, mode TEXT NOT NULL,
@@ -126,6 +154,8 @@ def protect_requests():
         return
     if request.endpoint == "scan":
         if not same(request.headers.get("X-Scan-Key"), KEY): abort(403)
+    elif request.endpoint=="scan_confirmation":
+        pass  # This endpoint checks its signed, single-use scan capability.
     elif request.method == "POST":
         # The LAN dashboard is open, but cross-site form submissions still
         # require the form token. The scan endpoint keeps its original key.
@@ -137,7 +167,7 @@ def finish(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
-    if request.method == "POST" and 200 <= response.status_code < 400:
+    if request.method == "POST" and 200 <= response.status_code < 400 and not (request.endpoint=="scan" and request.args.get("display")=="1"):
         try: maintain()
         except Exception: app.logger.exception("CSV refresh failed; maintenance will retry")
     return response
@@ -240,7 +270,9 @@ def reset_tags():
     if request.form.get("confirm")!="yes": abort(400,"Confirm that you want to clear every live NFC assignment")
     with db(True) as c:
         rows=c.execute("SELECT * FROM products WHERE archived=0 AND cancelled=0 AND tag IS NOT NULL").fetchall()
-        for row in rows: release_tag(c,dict(row),"NFC assignments reset; tag name kept for reuse")
+        for row in rows:
+            with ledger_action(c):
+                release_tag(c,dict(row),"NFC assignments reset; tag name kept for reuse")
     flash(f"Cleared {len(rows)} NFC assignments. Known tags, weights and purchase history are unchanged.")
     return redirect(url_for("home",tab="settings",_anchor="tag-setup"))
 
@@ -249,7 +281,7 @@ def add():
     tag=selected_tag()
     starting=20 # All new containers are 10g, in half-gram units.
     try:
-        with db(True) as c:
+        with db(True,track=True) as c:
             fields=product_fields(c)
             reuse_empty_tag(c,tag)
             fields.update(tag=tag,original_tag=tag,remaining=starting,start_units=starting)
@@ -265,7 +297,7 @@ def add():
 def assign_tag(ident):
     tag=selected_tag(required=True)
     try:
-        with db(True) as c:
+        with db(True,track=True) as c:
             p=get_product(c,ident,False)
             if p["archived"]:
                 # Restore an old empty container on explicit assignment only.
@@ -386,17 +418,19 @@ def confirm_import():
                 # Preserve already-registered weights, price, purchase chronology and tags.
                 if len(matches)==1 and not matches[0]["workbook_ref"]:
                     p=matches[0]
-                    c.execute("UPDATE products SET workbook_ref=?,thc=CASE WHEN COALESCE(thc,'')='' THEN ? ELSE thc END WHERE id=?",
-                              (ref,row["thc"],p["id"]))
-                    p=get_product(c,p["id"],False)
-                    record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Workbook reference attached; stock and tag preserved")
+                    with ledger_action(c):
+                        c.execute("UPDATE products SET workbook_ref=?,thc=CASE WHEN COALESCE(thc,'')='' THEN ? ELSE thc END WHERE id=?",
+                                  (ref,row["thc"],p["id"]))
+                        p=get_product(c,p["id"],False)
+                        record(c,p,"metadata",0,p["remaining"],p["remaining"],detail="Workbook reference attached; stock and tag preserved")
                     attached+=1
                 else: skipped+=1
                 continue
-            ident=c.execute("""INSERT INTO products(tag,original_tag,name,remaining,price,start_units,thc,import_opening,workbook_ref)
-                VALUES(NULL,NULL,?,?,?,?,?,1,?)""",(row["name"],row["remaining"],row["price"],20,row["thc"],ref)).lastrowid
-            p=get_product(c,ident)
-            record(c,p,"opening",0,None,p["remaining"],detail="Workbook opening stock (rounded to nearest 0.5g); no purchase or prior usage inferred")
+            with ledger_action(c):
+                ident=c.execute("""INSERT INTO products(tag,original_tag,name,remaining,price,start_units,thc,import_opening,workbook_ref)
+                    VALUES(NULL,NULL,?,?,?,?,?,1,?)""",(row["name"],row["remaining"],row["price"],20,row["thc"],ref)).lastrowid
+                p=get_product(c,ident)
+                record(c,p,"opening",0,None,p["remaining"],detail="Workbook opening stock (rounded to nearest 0.5g); no purchase or prior usage inferred")
             existing[row["name"].casefold()].append(p)
             added+=1
     flash(f"Imported {added} unassigned containers; attached reference to {attached} existing; skipped {skipped} already listed.")
@@ -561,7 +595,7 @@ def historical_purchases_confirm():
 
 @app.route("/purchase-date/<int:ident>",methods=["GET","POST"])
 def purchase_date(ident):
-    with db(request.method=="POST") as c:
+    with db(request.method=="POST",track=True) as c:
         p=get_product(c,ident,False)
         if request.method=="GET":
             return render_template("purchase_date.html",p=p,today=local_today().isoformat(),csrf=CSRF)
@@ -576,7 +610,7 @@ def purchase_date(ident):
 
 @app.post("/edit/<int:ident>")
 def edit(ident):
-    with db(True) as c:
+    with db(True,track=True) as c:
         old=get_product(c,ident,False)
         fields=product_fields(c)
         c.execute("UPDATE products SET "+",".join(k+"=?" for k in fields)+" WHERE id=?",(*fields.values(),ident))
@@ -598,6 +632,10 @@ def is_deduction(event):
             or (event["delta"]==-2 and event["kind"]=="manual"))
 
 def deduct(field, value, kind, amount=1, receipt=False):
+    with db(True) as c:
+        return deduct_in(c,field,value,kind,amount,receipt)
+
+def deduct_in(c,field,value,kind,amount=1,receipt=False,preview=False):
     assert field in ("id","tag")
     assert amount==1 or (amount==2 and field=="id" and kind=="manual")
     def reply(message,status,confirmation,remaining=None):
@@ -605,36 +643,54 @@ def deduct(field, value, kind, amount=1, receipt=False):
         if remaining is not None: data["remaining"]=remaining
         if receipt: data["_receipt"]=confirmation
         return data,status
-    with db(True) as c:
-        row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?",(value,)).fetchone()
-        if row is None: return reply("Unknown tag",404,{"result":"unknown"})
-        p=dict(row)
-        if p["remaining"]<=0: return reply("Container empty",409,{"result":"empty","product":p["id"]})
-        if p["remaining"]<amount: return reply("Not enough stock for this deduction",409,{"result":"insufficient","product":p["id"]})
-        # Keep the existing shared five-second guard for manual deductions.
-        # NFC additionally has a ten-second cooldown for the tag itself, even
-        # if it was reassigned or its last scan was undone. Rejected attempts
-        # never create an event or extend the cooldown.
-        recent_deduction=c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
-                         AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone()
-        recent_tag_scan=kind=="scan" and c.execute("""SELECT 1 FROM events
-            WHERE kind='scan' AND delta=-1 AND (tag_snapshot=? OR (tag_snapshot IS NULL AND product=?))
-            AND time>=datetime('now',?) LIMIT 1""",(value,p["id"],f"-{NFC_SCAN_COOLDOWN_SECONDS} seconds")).fetchone()
-        if recent_deduction or recent_tag_scan:
-            return reply("Duplicate ignored",409,{"result":"duplicate","product":p["id"]})
-        remaining=p["remaining"]-amount
-        c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
-        event_id=record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
-        return reply(f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining",200,{"result":"recorded","event":event_id},remaining/2)
+    row=c.execute(f"SELECT * FROM products WHERE archived=0 AND cancelled=0 AND {field}=?",(value,)).fetchone()
+    if row is None: return reply("Unknown tag",404,{"result":"unknown"})
+    p=dict(row)
+    if p["remaining"]<=0: return reply("Container empty",409,{"result":"empty","product":p["id"]})
+    if p["remaining"]<amount: return reply("Not enough stock for this deduction",409,{"result":"insufficient","product":p["id"]})
+    # Checking and recording share one transaction; neither rejected nor
+    # pending scans count towards usage or extend the successful-scan cooldown.
+    recent_deduction=c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
+                     AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone()
+    recent_tag_scan=kind=="scan" and c.execute("""SELECT 1 FROM events
+        WHERE kind='scan' AND delta=-1 AND (tag_snapshot=? OR (tag_snapshot IS NULL AND product=?))
+        AND time>=datetime('now',?) LIMIT 1""",(value,p["id"],f"-{NFC_SCAN_COOLDOWN_SECONDS} seconds")).fetchone()
+    if recent_deduction or recent_tag_scan:
+        return reply("Duplicate ignored",409,{"result":"duplicate","product":p["id"]})
+    if preview: return reply("Awaiting confirmation",200,{"result":"pending","product":p["id"]})
+    remaining=p["remaining"]-amount
+    c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
+    event_id=record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
+    return reply(f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining",200,{"result":"recorded","event":event_id},remaining/2)
+
+SCAN_CONFIRM_TTL=600
 
 def scan_receipt_serializer():
     return URLSafeTimedSerializer(app.secret_key,salt="scan-confirmation-v1")
 
 def scan_receipt_url(payload):
-    # A signed, short-lived URL contains only an event/product ID and outcome.
-    # Opening it is read-only and never performs a second deduction.
     token=scan_receipt_serializer().dumps(payload)
     return Response(url_for("scan_confirmation",token=token,_external=True),mimetype="text/plain")
+
+def pending_row(c,nonce):
+    if not isinstance(nonce,str) or len(nonce)>100: return None
+    return c.execute("SELECT * FROM pending_scans WHERE nonce=? AND created>=?",(nonce,int(time.time())-SCAN_CONFIRM_TTL)).fetchone()
+
+def begin_pending_scan(tag):
+    with db(True) as c:
+        result,status=deduct_in(c,"tag",tag,"scan",receipt=True,preview=True)
+        if status!=200: return result["_receipt"]
+        ident=result["_receipt"]["product"]
+        instant=int(time.time())
+        # A rescan while a decision is outstanding returns the same request.
+        # Expired capabilities are discarded, not applied.
+        c.execute("DELETE FROM pending_scans WHERE created<?",(instant-SCAN_CONFIRM_TTL,))
+        existing=c.execute("SELECT nonce FROM pending_scans WHERE product=? AND tag=? AND outcome IS NULL AND created>=? ORDER BY created DESC LIMIT 1",
+                           (ident,tag,instant-SCAN_CONFIRM_TTL)).fetchone()
+        nonce=existing["nonce"] if existing else secrets.token_urlsafe(24)
+        if not existing:
+            c.execute("INSERT INTO pending_scans(nonce,product,tag,created) VALUES(?,?,?,?)",(nonce,ident,tag,instant))
+        return {"result":"pending","nonce":nonce}
 
 @app.post("/scan")
 def scan():
@@ -642,12 +698,27 @@ def scan():
     data=request.get_json(silent=True)
     if not isinstance(data,dict) or not isinstance(data.get("tag"),str) or not data["tag"].strip():
         return scan_receipt_url({"result":"invalid"}) if display else (jsonify(message="Invalid tag"),400)
-    result,status=deduct("tag",data["tag"],"scan",receipt=display)
-    # Display mode returns the page URL as text even for a rejected scan. The
-    # Shortcut can open it with one action; unmodified clients retain JSON/status.
-    return scan_receipt_url(result["_receipt"]) if display else (jsonify(result),status)
+    if display: return scan_receipt_url(begin_pending_scan(data["tag"]))
+    result,status=deduct("tag",data["tag"],"scan")
+    return jsonify(result),status
 
-@app.get("/scan/confirmation/<token>")
+def commit_pending_scan(payload,decision):
+    """Only a signed, explicit confirmation POST can consume a pending scan."""
+    with db(True) as c:
+        row=pending_row(c,payload.get("nonce"))
+        if not row: abort(404,"Confirmation unavailable or expired.")
+        if row["outcome"] is not None: return
+        if decision=="cancel":
+            outcome={"result":"cancelled"}
+        else:
+            p=c.execute("SELECT id FROM products WHERE id=? AND tag=? AND archived=0 AND cancelled=0",(row["product"],row["tag"])).fetchone()
+            if p is None: outcome={"result":"reassigned"}
+            else:
+                result,status=deduct_in(c,"tag",row["tag"],"scan",receipt=True)
+                outcome=result["_receipt"]
+        c.execute("UPDATE pending_scans SET outcome=? WHERE nonce=?",(json.dumps(outcome),row["nonce"]))
+
+@app.route("/scan/confirmation/<token>",methods=["GET","POST"])
 def scan_confirmation(token):
     error_messages={
         "unknown":("Unknown tag","This tag is not assigned to a container."),
@@ -656,14 +727,39 @@ def scan_confirmation(token):
         "duplicate":("Duplicate ignored",f"Wait at least {NFC_SCAN_COOLDOWN_SECONDS} seconds between scans of the same tag."),
         "invalid":("Invalid scan","The Shortcut did not send a valid tag name."),
         "reversed":("Scan reversed","This scan was reversed or its container was cancelled."),
+        "cancelled":("Scan cancelled","You cancelled this scan."),
+        "reassigned":("Tag changed","The tag no longer belongs to the original container. Scan again if needed."),
         "expired":("Confirmation unavailable","This confirmation has expired or is invalid."),
     }
-    receipt=None; name=None
+    receipt=None; pending=None; name=None
     try:
-        payload=scan_receipt_serializer().loads(token,max_age=600)
+        payload=scan_receipt_serializer().loads(token,max_age=SCAN_CONFIRM_TTL)
         result=payload["result"]
+    except (BadSignature,KeyError,TypeError,ValueError):
+        payload={}; result="expired"
+    if request.method=="POST":
+        if result!="pending": abort(404,"This is not a pending scan.")
+        decision=request.form.get("decision")
+        if decision not in ("confirm","cancel"): abort(400,"Choose Confirm or Cancel.")
+        commit_pending_scan(payload,decision)
+        # Reloads, browser back and retries cannot cause another deduction.
+        return redirect(url_for("scan_confirmation",token=token),code=303)
+    if result=="pending":
+        with db() as c:
+            row=pending_row(c,payload.get("nonce"))
+            if row is None: result="expired"
+            elif row["outcome"] is not None:
+                payload=json.loads(row["outcome"]); result=payload["result"]
+            else:
+                p=c.execute("SELECT * FROM products WHERE id=? AND tag=? AND archived=0 AND cancelled=0",(row["product"],row["tag"])).fetchone()
+                if p is None: result="reassigned"
+                elif p["remaining"]<1:
+                    payload={"result":"empty","product":p["id"]}; result="empty"
+                else:
+                    pending=dict(name=p["name"],tag=p["tag"],remaining=p["remaining"]/2,capacity=p["start_units"]/2,
+                                 after=(p["remaining"]-1)/2,cost=p["price"]/p["start_units"])
+    try:
         if result=="recorded":
-            # Use the exact committed scan snapshot, not a subsequent jar balance.
             with db() as c:
                 event=c.execute("""SELECT e.*,p.cancelled FROM events e JOIN products p ON p.id=e.product
                     WHERE e.id=? AND e.kind='scan' AND e.delta=-1""",(payload["event"],)).fetchone()
@@ -679,13 +775,13 @@ def scan_confirmation(token):
             with db() as c:
                 product=c.execute("SELECT name FROM products WHERE id=? AND cancelled=0",(payload["product"],)).fetchone()
             if product: name=product["name"]
-        elif result not in error_messages: result="expired"
-    except (BadSignature,KeyError,TypeError,ValueError):
+        elif result!="pending" and result not in error_messages: result="expired"
+    except (KeyError,TypeError,ValueError):
         result="expired"
-    heading,description=error_messages.get(result,("Scan recorded","Stock deduction saved."))
-    response=app.make_response((render_template("scan_confirmation.html",receipt=receipt,name=name,heading=heading,description=description),
+    heading,description=error_messages.get(result,("Confirm scan","Nothing has been recorded yet.") if pending else ("Scan recorded","Stock deduction saved."))
+    response=app.make_response((render_template("scan_confirmation.html",receipt=receipt,pending=pending,name=name,heading=heading,description=description),
         404 if result=="expired" else 200))
-    response.headers["Content-Security-Policy"]="default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    response.headers["Content-Security-Policy"]="default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action "+("'self'" if pending else "'none'")
     return response
 
 @app.post("/use/<int:ident>")
@@ -709,7 +805,7 @@ def cancel_container(ident):
     destination=url_for("home",tab=return_to,_anchor="stocked-containers" if return_to=="overview" else None)
     if request.method=="POST" and request.form.get("confirm")!="yes":
         abort(400,"Confirm cancellation of the mistaken container first")
-    with db(request.method=="POST") as c:
+    with db(request.method=="POST",track=True) as c:
         row=c.execute("SELECT * FROM products WHERE id=?",(ident,)).fetchone()
         if not row: abort(404,"Container not found")
         p=dict(row)
@@ -729,7 +825,7 @@ def cancel_container(ident):
 
 @app.post("/correct/<int:ident>")
 def correct(ident):
-    with db(True) as c:
+    with db(True,track=True) as c:
         p=get_product(c,ident)
         n=units("grams",Decimal(p["start_units"])/2)
         c.execute("UPDATE products SET remaining=? WHERE id=?",(n,ident))
@@ -739,21 +835,195 @@ def correct(ident):
         return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
     return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
 
+class UndoUnavailable(ValueError):
+    pass
+
+def cancelled_state(p):
+    return dict(p,cancelled=1,archived=1,remaining=0,tag=None)
+
+def later_active(c,product,ident,kinds=None):
+    sql="SELECT 1 FROM events WHERE product=? AND id>? AND undone=0 AND kind!='undo'"
+    args=[product,ident]
+    if kinds:
+        sql+=" AND kind IN ("+",".join("?" for _ in kinds)+")"
+        args.extend(kinds)
+    return bool(c.execute(sql+" LIMIT 1",args).fetchone())
+
+def validate_restore(c,targets):
+    states=product_states(c)
+    states.update(targets)
+    tags={}; successors={}
+    for p in states.values():
+        if p["remaining"]<0 or p["remaining"]>p["start_units"]:
+            raise UndoUnavailable("Undo would put stock outside container capacity.")
+        if p["tag"] is not None:
+            if p["tag"] in tags: raise UndoUnavailable("The NFC tag is now assigned elsewhere. Undo the newer assignment first.")
+            tags[p["tag"]]=p["id"]
+        if not p["cancelled"] and p["restocked_from"] is not None:
+            source=p["restocked_from"]
+            if source in successors: raise UndoUnavailable("A newer replacement already exists. Undo that restock first.")
+            successors[source]=p["id"]
+            if source in states and states[source]["cancelled"]:
+                raise UndoUnavailable("A newer replacement depends on this container. Undo that restock first.")
+
+def prepare_undo(c,ident):
+    """One validator for the history buttons and POST route. Never guesses missing old state."""
+    row=c.execute("SELECT * FROM events WHERE id=?",(ident,)).fetchone()
+    if not row: raise UndoUnavailable("Transaction not found.")
+    e=dict(row)
+    if e["undone"]: raise UndoUnavailable("Already reversed.")
+    raw=c.execute("SELECT * FROM products WHERE id=?",(e["product"],)).fetchone()
+    if not raw: raise UndoUnavailable("Container no longer exists.")
+    p=dict(raw); pid=p["id"]; kind=e["kind"]
+    members=[e]; flags={ident:1}
+    targets={}; confirm="Reverse this transaction? The original record will be kept."
+    label="Undo"
+
+    def active():
+        if p["cancelled"]: raise UndoUnavailable("Restore the cancelled container first.")
+        if p["archived"]: raise UndoUnavailable("Undo the archive or restock first.")
+
+    def newest(kinds=None):
+        if later_active(c,pid,ident,kinds):
+            raise UndoUnavailable("Undo newer related transactions first.")
+
+    if is_deduction(e):
+        active()
+        if later_active(c,pid,ident,("correction",)):
+            raise UndoUnavailable("A later measured correction supersedes this deduction. Undo that correction first.")
+        targets[pid]=dict(p,remaining=p["remaining"]-e["delta"])
+        confirm="Reverse this recorded deduction and restore its weight and cost?"
+    elif e["action_id"] is not None:
+        action=c.execute("SELECT * FROM ledger_actions WHERE id=?",(e["action_id"],)).fetchone()
+        if not action: raise UndoUnavailable("Previous transaction state is unavailable.")
+        members=[dict(r) for r in c.execute("SELECT * FROM events WHERE action_id=? ORDER BY id",(e["action_id"],))]
+        if not members or any(m["undone"] for m in members):
+            raise UndoUnavailable("Already reversed.")
+        before={int(i):v for i,v in json.loads(action["before_json"]).items()}
+        after={int(i):v for i,v in json.loads(action["after_json"]).items()}
+        if before.keys()!=after.keys() or any(v is None for v in after.values()):
+            raise UndoUnavailable("Previous transaction state is unavailable.")
+        current=product_states(c)
+        last=max(m["id"] for m in members)
+        for i,expected in after.items():
+            if current.get(i)!=expected or later_active(c,i,last):
+                raise UndoUnavailable("Undo newer related transactions first.")
+            targets[i]=before[i] if before[i] is not None else cancelled_state(expected)
+        flags={m["id"]:1 for m in members}
+        for i,(old,new) in json.loads(action["flags_json"]).items():
+            value=c.execute("SELECT undone FROM events WHERE id=?",(int(i),)).fetchone()
+            if not value or value["undone"]!=new:
+                raise UndoUnavailable("A linked transaction has changed. Undo newer changes first.")
+            flags[int(i)]=old
+        if kind=="undo": label="Redo"
+        if len(members)>1:
+            confirm=f"Reverse all {len(members)} linked transactions from this operation? Stock, tags and costs will be restored together."
+        elif kind=="undo":
+            confirm="Undo this reversal and reapply the original change?"
+            label="Redo"
+        elif kind in ("registered","opening"):
+            confirm="Undo this container addition? The container, purchase and order totals will be removed, with history retained."
+    # The following use only prior values already recorded in older databases.
+    elif kind=="correction":
+        active()
+        newest(("scan","manual","legacy","correction","registered","archive","container_cancelled"))
+        if e["before_units"] is None or p["remaining"]!=e["after_units"]:
+            raise UndoUnavailable("The previous measured weight is unavailable or has changed.")
+        targets[pid]=dict(p,remaining=e["before_units"])
+    elif kind=="registered" or (kind=="opening" and p["import_opening"] and (e["detail"] or "").startswith("Workbook opening stock")):
+        if p["cancelled"]: raise UndoUnavailable("Container already cancelled.")
+        targets[pid]=cancelled_state(p)
+        confirm="Cancel this older container and all its recorded usage and purchase totals? Other past tag changes cannot be restored automatically."
+    elif kind=="undo":
+        active()
+        old=c.execute("SELECT * FROM events WHERE id=?",(e["reverses"],)).fetchone()
+        if not old or not old["undone"] or old["product"]!=pid or not is_deduction(old) or e["delta"]!=-old["delta"]:
+            raise UndoUnavailable("The original reversal state is unavailable.")
+        newest(("scan","manual","legacy","correction","archive","container_cancelled"))
+        targets[pid]=dict(p,remaining=p["remaining"]-e["delta"])
+        flags[old["id"]]=0
+        confirm="Reapply the original deduction to stock and recorded costs?"
+        label="Redo"
+    elif kind in ("tag_assigned","tag_released","archive"):
+        if p["cancelled"]: raise UndoUnavailable("Restore the cancelled container first.")
+        newest(("tag_assigned","tag_released","archive","registered","container_cancelled"))
+        if kind=="tag_released":
+            if p["archived"] or p["tag"] is not None or not e["tag_snapshot"]:
+                raise UndoUnavailable("The previous tag is unavailable or the assignment has changed.")
+            targets[pid]=dict(p,tag=e["tag_snapshot"])
+        elif kind=="tag_assigned":
+            if p["archived"] or p["tag"]!=e["tag_snapshot"] or not p["tag"]:
+                raise UndoUnavailable("The assignment has changed.")
+            if (e["detail"] or "").startswith("Previously archived"):
+                raise UndoUnavailable("This older assignment did not save the previous archive state.")
+            targets[pid]=dict(p,tag=None)
+        else:
+            if not p["archived"] or p["remaining"]!=0:
+                raise UndoUnavailable("The archive state has changed.")
+            if c.execute("SELECT 1 FROM products WHERE restocked_from=? AND cancelled=0",(pid,)).fetchone():
+                raise UndoUnavailable("Undo the replacement purchase first.")
+            targets[pid]=dict(p,archived=0,tag=e["tag_snapshot"] or None)
+    elif kind=="container_cancelled":
+        if not p["cancelled"]: raise UndoUnavailable("Container is already restored.")
+        # Old cancellation rows recorded the prior weight/tag, but not archive
+        # state. Only restore where a positive balance proves it was active.
+        if e["before_units"] is None or e["before_units"]<=0:
+            raise UndoUnavailable("This older cancellation did not save its previous archive state.")
+        targets[pid]=dict(p,cancelled=0,archived=0,remaining=e["before_units"],tag=e["tag_snapshot"] or None)
+    elif kind=="metadata":
+        newest(("metadata",))
+        detail=e["detail"] or ""
+        match=re.fullmatch(r"Purchase date corrected: (unspecified|\d{4}-\d{2}-\d{2}) to (unspecified|\d{4}-\d{2}-\d{2})",detail)
+        if p["cancelled"]: raise UndoUnavailable("Restore the cancelled container first.")
+        if match:
+            old,new=(None if x=="unspecified" else x for x in match.groups())
+            if p["purchased"]!=new: raise UndoUnavailable("The purchase date has changed.")
+            targets[pid]=dict(p,purchased=old)
+        else:
+            # Recover an old edit only if every changed field was recorded in
+            # both the immediately preceding and post-edit event snapshots.
+            mapping={"name":"product_name","price":"price_snapshot","manufacturer":"manufacturer_snapshot",
+                     "thc":"thc_snapshot","cbd":"cbd_snapshot","batch":"batch_snapshot","cycle_id":"cycle_snapshot"}
+            changed=detail.removeprefix("Edited: ").split(", ") if detail.startswith("Edited: ") else []
+            prior=c.execute("SELECT * FROM events WHERE product=? AND id<? ORDER BY id DESC LIMIT 1",(pid,ident)).fetchone()
+            if (not changed or any(k not in mapping for k in changed) or prior is None or
+                prior["start_snapshot"] is None or prior["product_name"] is None or
+                any(p[k]!=e[mapping[k]] for k in changed) or
+                any(prior[mapping[k]] is None and k!="cycle_id" for k in changed)):
+                raise UndoUnavailable("This older edit did not save its previous details. Edit the container to correct it.")
+            targets[pid]=dict(p,**{k:prior[mapping[k]] for k in changed})
+    else:
+        raise UndoUnavailable("This historical opening record has no earlier state to restore.")
+    validate_restore(c,targets)
+    return dict(targets=targets,flags=flags,members=members,confirm=confirm,label=label)
+
+def apply_undo(c,plan,ident):
+    targets=plan["targets"]
+    current=product_states(c)
+    # Free the affected tags and replacement slots as a group. SQLite's
+    # uniqueness checks and the enclosing transaction protect other jars.
+    for i in targets: c.execute("UPDATE products SET tag=NULL,cancelled=1 WHERE id=?",(i,))
+    for i,p in targets.items():
+        fields={k:v for k,v in p.items() if k!="id"}
+        c.execute("UPDATE products SET "+",".join(k+"=?" for k in fields)+" WHERE id=?",(*fields.values(),i))
+    for i,flag in plan["flags"].items(): c.execute("UPDATE events SET undone=? WHERE id=?",(flag,i))
+    for i,p in targets.items():
+        source=[m for m in plan["members"] if m["product"]==i]
+        costs=[m["cost"] for m in source if m["cost"] is not None]
+        before=current[i]["remaining"]; after=p["remaining"]
+        record(c,p,"undo",after-before,before,after,-sum(costs) if costs else None,
+               reverses=source[-1]["id"] if source else ident,
+               detail=f"Reversed transaction #{ident}"+(f" and {len(plan['members'])-1} linked records" if len(plan["members"])>1 else ""))
+
 @app.post("/undo/<int:ident>")
 def undo(ident):
-    with db(True) as c:
-        e=c.execute(f"SELECT * FROM events WHERE id=? AND {DEDUCTION_SQL} AND undone=0",(ident,)).fetchone()
-        if not e: abort(409,"Already reversed or not a deduction")
-        p=get_product(c,e["product"])
-        # An absolute measurement supersedes earlier estimated deductions.
-        if c.execute("SELECT 1 FROM events WHERE product=? AND id>? AND kind='correction'",(p["id"],ident)).fetchone():
-            abort(409,"A later measurement superseded this deduction. Use a stock correction instead.")
-        amount=-e["delta"]
-        if p["remaining"]+amount>p["start_units"]: abort(409,"Undo would exceed container capacity")
-        c.execute("UPDATE products SET remaining=remaining+? WHERE id=?",(amount,p["id"]))
-        c.execute("UPDATE events SET undone=1 WHERE id=?",(ident,))
-        record(c,p,"undo",amount,p["remaining"],p["remaining"]+amount,-e["cost"] if e["cost"] is not None else None,reverses=ident)
-    flash("Deduction reversed; both records retained.")
+    try:
+        with db(True,track=True) as c:
+            plan=prepare_undo(c,ident)
+            apply_undo(c,plan,ident)
+    except UndoUnavailable as e: abort(409,str(e))
+    except sqlite3.IntegrityError: abort(409,"Undo conflicts with a newer tag or restock. No changes were saved.")
+    flash("Transaction reversed; stock and totals recalculated. The original and reversal are retained.")
     return redirect(url_for("home",tab="history"))
 
 def archive_empty(c,p):
@@ -764,7 +1034,7 @@ def archive_empty(c,p):
 
 @app.post("/archive/<int:ident>")
 def archive(ident):
-    with db(True) as c:
+    with db(True,track=True) as c:
         p=get_product(c,ident)
         archive_empty(c,p)
     flash("Archived. Use Restock when you receive another container.")
@@ -778,7 +1048,7 @@ def restock(ident):
     purchased=form_date("purchased",True) or local_today().isoformat()
     if purchased>local_today().isoformat(): abort(400,"Restock only when the container has been received")
     try:
-        with db(True) as c:
+        with db(True,track=True) as c:
             old=get_product(c,ident,False)
             successor=c.execute("SELECT id,remaining,archived FROM products WHERE restocked_from=? AND cancelled=0",(ident,)).fetchone()
             if successor:
@@ -978,7 +1248,7 @@ def dataset(c):
         e["archived"]=p.get("archived",0)
     for p in products:
         p["ref"]=json.loads(p["workbook_ref"]) if p["workbook_ref"] else None
-        measured=next((e for e in events if e["product"]==p["id"] and e["kind"]=="correction" and e["after_units"] is not None),None)
+        measured=next((e for e in events if e["product"]==p["id"] and e["kind"]=="correction" and not e["undone"] and e["after_units"] is not None),None)
         last=next((e for e in events if e["product"]==p["id"] and e["kind"] in ("scan","manual","correction","undo","legacy") and (e["delta"]!=0 or e["kind"]=="correction")),None)
         p["measured_units"]=measured["after_units"] if measured else None
         p["measured_time"]=measured["time"] if measured else None
@@ -1393,12 +1663,15 @@ def home():
     peak=max([1]+[b["amount"] for b in bars])
     filtered=filter_events(events)
     page=max(1,request.args.get("page",1,type=int)); pages=max(1,math.ceil(len(filtered)/50)); page=min(page,pages)
-    # A correction is absolute; disallow undo through a subsequent correction.
-    latest_correct={}
-    for e in events:
-        if e["kind"]=="correction": latest_correct.setdefault(e["product"],e["id"])
-    for e in filtered:
-        e["can_undo"]=e["is_usage"] and not e["archived"] and e["id"]>latest_correct.get(e["product"],0)
+    # Validate only visible rows, rechecking atomically on submission.
+    if tab=="history":
+        with db() as c:
+            for e in filtered[(page-1)*50:page*50]:
+                try:
+                    plan=prepare_undo(c,e["id"])
+                    e.update(can_undo=True,undo_label=plan["label"],undo_confirm=plan["confirm"])
+                except UndoUnavailable as exc:
+                    e.update(can_undo=False,undo_reason=str(exc))
     query={k:request.args.get(k,"") for k in ("q","from","to","kind")}
     suggested_start=today.isoformat(); suggested_end=(today+timedelta(days=27)).isoformat(); suggested_delivery=(today+timedelta(days=28)).isoformat()
     template_id=request.args.get("template",type=int)
