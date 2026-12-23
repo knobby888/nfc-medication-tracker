@@ -295,6 +295,82 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.client.post(third+"bad",data={"decision":"confirm"}).status_code,404)
         self.assertEqual(len(self.read("SELECT * FROM events WHERE kind='scan'")),1)
 
+    def test_one_gram_phone_confirmation_receipt_totals_undo_and_cooldown(self):
+        today=self.module.local_today()
+        schedule=(today-timedelta(days=1)).isoformat()
+        self.module.save_schedule_start(schedule)
+        def totals():
+            with self.module.db() as c:
+                return self.module.summarize(self.module.dataset(c),schedule=schedule)
+        before=totals()
+        path=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        preview=self.client.get(path).text
+        self.assertIn("Confirm −0.5g",preview)
+        self.assertIn("Confirm −1g",preview)
+        self.assertIn("8.5g left · £8.00",preview)
+        self.assertNotIn('value="confirm_1g" disabled',preview)
+        self.assertEqual(self.client.get(path+"/status").text,"pending")
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        self.assertEqual(self.client.post(path,data={"decision":"confirm_1g"}).status_code,303)
+        self.assertEqual(self.client.post(path,data={"decision":"confirm"}).status_code,303)
+        event,=self.read("SELECT * FROM events WHERE kind='scan'")
+        self.assertEqual((event["delta"],event["before_units"],event["after_units"],event["cost"]),(-2,19,17,8))
+        receipt=self.client.get(path).text
+        for value in ('class="confirmed"',"Scan recorded","−1g","8.5g","£8.00","£68.00"):
+            self.assertIn(value,receipt)
+        self.assertEqual(self.client.get(path+"/status").text,"recorded")
+        after=totals()
+        for field,change in (("remaining",-1),("value",-8),("today_use",1),("all_use",1),("cycle_use",1),("cycle_cost",8),("all_cost",8),("lifetime_usage",1)):
+            self.assertAlmostEqual(after[field],before[field]+change,msg=field)
+        row,=list(csv.DictReader(io.StringIO(self.client.get("/csv/transactions.csv?kind=scan").data.decode("utf-8-sig"))))
+        self.assertEqual((row["Change grams (signed)"],row["Remaining grams"],row["Recorded usage cost GBP (signed)"]),("-1.0","8.5","8.00"))
+        with self.module.db(True) as c:
+            c.execute("UPDATE events SET time=datetime('now','-8 seconds') WHERE id=?",(event["id"],))
+        self.assertEqual(self.scan().status_code,409)
+        self.assertEqual(self.post(f'/undo/{event["id"]}').status_code,302)
+        self.assertEqual(self.client.get(path+"/status").text,"rejected")
+        self.assertEqual(self.scan().status_code,409)
+        reversed_totals=totals()
+        for field in ("remaining","value","today_use","all_use","cycle_use","cycle_cost","all_cost","lifetime_usage"):
+            self.assertEqual(reversed_totals[field],before[field],field)
+        undo,=self.read("SELECT * FROM events WHERE kind='undo'")
+        self.assertEqual((undo["delta"],undo["cost"]),(2,-8))
+
+    def test_one_gram_phone_confirmation_insufficient_and_exact_stock(self):
+        self.post("/correct/1",grams="0.5")
+        def begin():
+            return self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        path=begin()
+        self.assertIn('value="confirm_1g" disabled',self.client.get(path).text)
+        self.assertEqual(self.client.post(path,data={"decision":"confirm_1g"}).status_code,303)
+        self.assertIn("Insufficient stock",self.client.get(path).text)
+        self.assertEqual(self.client.get(path+"/status").text,"rejected")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],1)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        path=begin()
+        self.assertEqual(self.client.post(path,data={"decision":"cancel"}).status_code,303)
+        self.assertEqual(self.client.get(path+"/status").text,"cancelled")
+        self.assertEqual(self.client.post(path,data={"decision":"confirm_1g"}).status_code,303)
+        self.assertEqual(self.read("SELECT * FROM events WHERE kind='scan'"),[])
+        self.post("/correct/1",grams="1")
+        path=begin()
+        self.assertNotIn('value="confirm_1g" disabled',self.client.get(path).text)
+        self.assertEqual(self.client.post(path,data={"decision":"confirm_1g"}).status_code,303)
+        self.assertEqual(self.client.get(path+"/status").text,"recorded")
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],0)
+
+    def test_concurrent_phone_amount_choices_record_only_once(self):
+        path=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        def worker(decision):
+            with self.module.app.test_client() as client:
+                return client.post(path,data={"decision":decision}).status_code
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(worker,["confirm","confirm_1g","confirm","confirm_1g"])),[303]*4)
+        event,=self.read("SELECT * FROM events WHERE kind='scan'")
+        self.assertIn(event["delta"],(-1,-2))
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19+event["delta"])
+        self.assertEqual(self.client.get(path+"/status").text,"recorded")
+
     def test_phone_status_poll_read_only_and_reports_terminal_outcomes(self):
         from urllib.parse import urlsplit
         def begin(tag="jar01"):

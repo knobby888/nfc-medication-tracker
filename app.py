@@ -622,14 +622,14 @@ def edit(ident):
         return redirect(url_for("home",tab="container",ident=ident) if request.form.get("return_to")=="container" else url_for("home",tab="overview",_anchor=f"container-{ident}"))
     return redirect(url_for("home",tab="inventory",_anchor=f"container-{ident}"))
 
-# Only manual stock deductions can be 1g. NFC scans and legacy records
-# stay at 0.5g; corrections and cancellations are never counted as usage.
-DEDUCTION_SQL = "(delta=-1 AND kind IN ('scan','manual','legacy') OR delta=-2 AND kind='manual')"
+# Manual and explicitly confirmed NFC deductions can be 0.5g or 1g.
+# Legacy records stay at 0.5g; corrections and cancellations are not usage.
+DEDUCTION_SQL = "(delta=-1 AND kind IN ('scan','manual','legacy') OR delta=-2 AND kind IN ('manual','scan'))"
 NFC_SCAN_COOLDOWN_SECONDS = 10
 
 def is_deduction(event):
     return ((event["delta"]==-1 and event["kind"] in ("scan","manual","legacy"))
-            or (event["delta"]==-2 and event["kind"]=="manual"))
+            or (event["delta"]==-2 and event["kind"] in ("manual","scan")))
 
 def deduct(field, value, kind, amount=1, receipt=False):
     with db(True) as c:
@@ -637,7 +637,7 @@ def deduct(field, value, kind, amount=1, receipt=False):
 
 def deduct_in(c,field,value,kind,amount=1,receipt=False,preview=False):
     assert field in ("id","tag")
-    assert amount==1 or (amount==2 and field=="id" and kind=="manual")
+    assert amount==1 or (amount==2 and (field,kind) in (("id","manual"),("tag","scan")))
     def reply(message,status,confirmation,remaining=None):
         data={"message":message}
         if remaining is not None: data["remaining"]=remaining
@@ -653,7 +653,7 @@ def deduct_in(c,field,value,kind,amount=1,receipt=False,preview=False):
     recent_deduction=c.execute(f"""SELECT 1 FROM events WHERE product=? AND {DEDUCTION_SQL} AND undone=0
                      AND time>=datetime('now','-5 seconds')""",(p["id"],)).fetchone()
     recent_tag_scan=kind=="scan" and c.execute("""SELECT 1 FROM events
-        WHERE kind='scan' AND delta=-1 AND (tag_snapshot=? OR (tag_snapshot IS NULL AND product=?))
+        WHERE kind='scan' AND delta IN (-1,-2) AND (tag_snapshot=? OR (tag_snapshot IS NULL AND product=?))
         AND time>=datetime('now',?) LIMIT 1""",(value,p["id"],f"-{NFC_SCAN_COOLDOWN_SECONDS} seconds")).fetchone()
     if recent_deduction or recent_tag_scan:
         return reply("Duplicate ignored",409,{"result":"duplicate","product":p["id"]})
@@ -714,7 +714,8 @@ def commit_pending_scan(payload,decision):
             p=c.execute("SELECT id FROM products WHERE id=? AND tag=? AND archived=0 AND cancelled=0",(row["product"],row["tag"])).fetchone()
             if p is None: outcome={"result":"reassigned"}
             else:
-                result,status=deduct_in(c,"tag",row["tag"],"scan",receipt=True)
+                amount=2 if decision=="confirm_1g" else 1
+                result,status=deduct_in(c,"tag",row["tag"],"scan",amount=amount,receipt=True)
                 outcome=result["_receipt"]
         c.execute("UPDATE pending_scans SET outcome=? WHERE nonce=?",(json.dumps(outcome),row["nonce"]))
 
@@ -746,7 +747,7 @@ def scan_confirmation(token,status_only=False):
     if request.method=="POST":
         if result!="pending": abort(404,"This is not a pending scan.")
         decision=request.form.get("decision")
-        if decision not in ("confirm","cancel"): abort(400,"Choose Confirm or Cancel.")
+        if decision not in ("confirm","confirm_1g","cancel"): abort(400,"Choose Confirm or Cancel.")
         commit_pending_scan(payload,decision)
         # Reloads, browser back and retries cannot cause another deduction.
         return redirect(url_for("scan_confirmation",token=token),code=303)
@@ -763,12 +764,14 @@ def scan_confirmation(token,status_only=False):
                     payload={"result":"empty","product":p["id"]}; result="empty"
                 else:
                     pending=dict(name=p["name"],tag=p["tag"],remaining=p["remaining"]/2,capacity=p["start_units"]/2,
-                                 after=(p["remaining"]-1)/2,cost=p["price"]/p["start_units"])
+                                 after=(p["remaining"]-1)/2,cost=p["price"]/p["start_units"],
+                                 can_deduct_one=p["remaining"]>=2,after_one=(p["remaining"]-2)/2,
+                                 cost_one=2*p["price"]/p["start_units"])
     try:
         if result=="recorded":
             with db() as c:
                 event=c.execute("""SELECT e.*,p.cancelled FROM events e JOIN products p ON p.id=e.product
-                    WHERE e.id=? AND e.kind='scan' AND e.delta=-1""",(payload["event"],)).fetchone()
+                    WHERE e.id=? AND e.kind='scan' AND e.delta IN (-1,-2)""",(payload["event"],)).fetchone()
             if event is None: result="expired"
             elif event["undone"] or event["cancelled"]: result="reversed"; name=event["product_name"]
             else:

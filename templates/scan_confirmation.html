@@ -11,16 +11,18 @@
 <h1 id="scan-heading">{{heading}}</h1>
 {% if pending %}
 <h2 class="product">{{pending.name}}</h2>
-<p class="deduction">−0.5g</p>
 <p class="muted">Not yet recorded</p>
 <section class="balance-card" aria-label="Stock before confirmation">
 <span>Current stock</span><strong>{{pending.remaining|g}} <small>/ {{pending.capacity|g}}</small></strong>
 <progress value="{{pending.remaining}}" max="{{pending.capacity}}" aria-label="Current stock"></progress>
-<div class="values"><div><span>After confirmation</span><b>{{pending.after|g}}</b></div><div><span>Recorded cost</span><b>{{pending.cost|gbp}}</b></div></div>
+
 </section>
 <p class="meta">{{pending.tag}}</p>
 <form class="scan-decisions" method="post">
-<button class="done confirm" type="submit" name="decision" value="confirm">Confirm −0.5g</button>
+<div class="amount-options">
+<div class="amount-option"><button class="done confirm" type="submit" name="decision" value="confirm">Confirm −0.5g</button><p class="option-info">{{pending.after|g}} left · {{pending.cost|gbp}}</p></div>
+<div class="amount-option"><button class="done confirm confirm-one" type="submit" name="decision" value="confirm_1g"{% if not pending.can_deduct_one %} disabled{% endif %}>Confirm −1g</button><p class="option-info">{% if pending.can_deduct_one %}{{pending.after_one|g}} left · {{pending.cost_one|gbp}}{% else %}Less than 1g available{% endif %}</p></div>
+</div>
 <button class="done" type="submit" name="decision" value="cancel">Cancel — no stock deducted</button>
 </form>
 {% elif receipt %}
