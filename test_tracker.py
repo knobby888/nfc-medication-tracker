@@ -156,6 +156,104 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(self.post("/use/1",return_to="overview").status_code,302)
         self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],18)
 
+    def test_currency_half_up_dashboard_receipt_kiosk_and_csv(self):
+        from datetime import date
+        self.assertEqual(self.module.cash(149.125),"149.13")
+        self.assertEqual(self.module.cash(-149.125),"-149.13")
+        self.assertEqual(self.module.gbp(149.125),"£149.13")
+        self.assertEqual(self.module.money_sum([.1,.2,.025]),.325)
+        self.module.save_schedule_start((self.module.local_today()-timedelta(days=1)).isoformat())
+        with self.module.db(True) as c:
+            c.execute("UPDATE products SET price=142.5 WHERE id=1")
+        path=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        self.assertEqual(self.client.post(path,data={"decision":"confirm"}).status_code,303)
+        self.assertIn("£7.13",self.client.get(path).text)
+        self.assertIn("£7.13",self.client.get("/").text)
+        self.assertIn("£7.13",self.client.get("/kiosk").text)
+        self.assertEqual(self.client.get("/kiosk/status").json["cycle_usage_value"],7.13)
+        rows=list(csv.DictReader(io.StringIO(self.client.get("/csv/transactions.csv?kind=scan").data.decode("utf-8-sig"))))
+        self.assertEqual(rows[0]["Recorded usage cost GBP (signed)"],"7.13")
+        self.assertEqual(self.read("SELECT cost FROM events WHERE kind='scan'")[0]["cost"],7.125)
+
+    def test_backup_calendar_missed_schedule_retention_and_manual(self):
+        from datetime import datetime,timezone
+        UTC=timezone.utc
+        config={**self.module.BACKUP_DEFAULTS,"frequency":"monthly","monthday":31,"at":"09:00"}
+        due,next_slot=self.module.backup_slots(config,datetime(2030,2,28,8,0,tzinfo=UTC))
+        self.assertEqual(due,datetime(2030,1,31,9,0,tzinfo=UTC))
+        self.assertEqual(next_slot,datetime(2030,2,28,9,0,tzinfo=UTC))
+        config.update(frequency="weekly",weekday=0,at="09:00")
+        due,next_slot=self.module.backup_slots(config,datetime(2030,7,1,8,30,tzinfo=UTC))
+        self.assertEqual(due,datetime(2030,7,1,8,0,tzinfo=UTC))
+        self.assertEqual(next_slot,datetime(2030,7,8,8,0,tzinfo=UTC))
+        instant=[datetime(2030,1,1,12,tzinfo=UTC)]
+        self.module.now=lambda:instant[0]
+        self.assertEqual(self.post("/backup/settings",frequency="daily",at="07:00",weekday="0",monthday="31",retention="1").status_code,302)
+        self.assertEqual(self.post("/backup/settings",frequency="broken",at="07:00",retention="1").status_code,400)
+        self.assertEqual(self.post("/backup/now").status_code,302)
+        self.assertEqual(len(list((self.root/"backups").glob("manual-*.db"))),1)
+        instant[0]=datetime(2030,1,5,12,tzinfo=UTC)
+        self.module.maintain()
+        self.module.maintain()
+        folder=self.root/"backups"
+        self.assertEqual(len(list(folder.glob("scheduled-*.db"))),1)
+        self.assertTrue((folder/"scheduled-20300105T070000.db").exists())
+        instant[0]=datetime(2030,1,6,12,tzinfo=UTC)
+        self.module.maintain()
+        self.assertFalse((folder/"scheduled-20300105T070000.db").exists())
+        self.assertTrue((folder/"scheduled-20300106T070000.db").exists())
+        self.assertEqual(len(list(folder.glob("manual-*.db"))),1)
+        self.assertIn("Next scheduled backup",self.client.get("/?tab=settings").text)
+        self.assertIn("07 Jan 2030 07:00",self.client.get("/?tab=settings").text)
+
+    def test_database_restore_preview_confirm_safety_and_duplicate(self):
+        import re
+        # Export a valid snapshot including an outstanding phone confirmation.
+        phone=self.client.post("/scan?display=1",json={"tag":"jar01"},headers=self.scanheaders).text
+        snapshot=self.client.get("/backup").data
+        self.assertEqual(self.client.post(phone,data={"decision":"confirm_1g"}).status_code,303)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
+        def preview(content):
+            return self.client.post("/restore/preview",data={"csrf":self.module.CSRF,"database":(io.BytesIO(content),"test.db")})
+        self.assertEqual(preview(b"not sqlite").status_code,400)
+        with sqlite3.connect(self.root/"wrong.db") as c: c.execute("CREATE TABLE unrelated(a)")
+        self.assertEqual(preview((self.root/"wrong.db").read_bytes()).status_code,400)
+        page=preview(snapshot)
+        self.assertEqual(page.status_code,200)
+        self.assertIn("9.5g",page.text)
+        token=re.search(r'name="token" value="([^"]+)"',page.text).group(1)
+        self.assertEqual(self.post("/restore/confirm",token=token).status_code,400)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],17)
+        self.assertEqual(self.post("/restore/confirm",token=token,confirm="restore").status_code,302)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+        self.assertEqual(self.read("SELECT * FROM pending_scans"),[])
+        self.assertEqual(self.post("/restore/confirm",token=token,confirm="restore").status_code,409)
+        safety,=list((self.root/"backups").glob("pre-restore-*.db"))
+        with sqlite3.connect(safety) as c:
+            self.assertEqual(c.execute("SELECT remaining FROM products WHERE id=1").fetchone()[0],17)
+            self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+        self.assertEqual(self.client.get("/backup/file/"+safety.name).status_code,200)
+        self.assertEqual(self.client.get("/backup/file/unknown.db").status_code,404)
+        self.assertIn("9.5g",self.client.get("/").text)
+        self.assertEqual(self.client.post(phone,data={"decision":"confirm_1g"}).status_code,404)
+
+    def test_database_restore_rejects_stale_preview_and_failed_safety_copy(self):
+        import re
+        from unittest.mock import patch
+        snapshot=self.client.get("/backup").data
+        def preview():
+            r=self.client.post("/restore/preview",data={"csrf":self.module.CSRF,"database":(io.BytesIO(snapshot),"test.db")})
+            self.assertEqual(r.status_code,200)
+            return re.search(r'name="token" value="([^"]+)"',r.text).group(1)
+        token=preview()
+        self.post("/correct/1",grams="5")
+        self.assertEqual(self.post("/restore/confirm",token=token,confirm="restore").status_code,409)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],10)
+        token=preview()
+        with patch.object(self.module,"make_named_backup",side_effect=sqlite3.OperationalError("disk unavailable")):
+            self.assertEqual(self.post("/restore/confirm",token=token,confirm="restore").status_code,400)
+        self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],10)
+
     def test_phone_scan_receipt_uses_committed_snapshot_and_is_read_only(self):
         from urllib.parse import urlsplit
         url="/scan?display=1"

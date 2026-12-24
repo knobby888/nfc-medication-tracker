@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Restore database · Flower Ledger</title><link rel="stylesheet" href="{{url_for('static',filename='style.css')}}"></head>
+<body><main class="errorpage importpreview"><header><h1>Review database restore</h1><a href="{{url_for('home',tab='settings',_anchor='backup-settings')}}">Cancel</a></header><section class="panel">
+<p>Validated backup: <b>{{filename}}</b></p>
+<div class="metrics"><div class="metric"><strong>{{preview.products}}</strong><span>Containers</span></div>
+<div class="metric"><strong>{{preview.transactions}}</strong><span>Transactions</span></div>
+<div class="metric"><strong>{{preview.remaining|g}}</strong><span>Remaining stock</span></div>
+<div class="metric"><strong>{{preview.cycle_use|g}}</strong><span>Recorded cycle usage</span></div>
+<div class="metric"><strong>{{preview.cycle_cost|gbp}}</strong><span>Cycle usage value</span></div></div>
+<p><b>This replaces your entire ledger with the selected backup.</b> Any stock records, tag changes, or transactions made after that backup will no longer be in the active ledger. Your current ledger will be saved in a separate pre-restore backup first. Your backup schedule and Pi configuration remain unchanged.</p>
+<form method="post" action="{{url_for('restore_confirm')}}"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="token" value="{{token}}"><label><input class="importcheck" type="checkbox" name="confirm" value="restore" required> I understand that this replaces the current ledger.</label><button class="primary" type="submit">Restore database</button> <a href="{{url_for('home',tab='settings',_anchor='backup-settings')}}">Cancel</a></form></section>
+</main></body></html>

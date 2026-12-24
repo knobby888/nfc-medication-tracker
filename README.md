@@ -36,7 +36,13 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 ## CSV and backups
 
-The database is authoritative. A local maintenance container refreshes the CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Daily database snapshots and daily CSV sets are kept under `data/backups/` for up to 30 days. The main transaction ledger is not pruned.
+The database is authoritative. A local maintenance container refreshes the CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Choose **NFC & backups → Backup & restore** to configure daily, weekly or monthly database backups, UK time, weekday/month day and the number of scheduled copies to retain (default 30). Monthly dates beyond the month end use its final day. The maintenance service checks every minute; if the Pi misses one or more scheduled times, it makes one catch-up backup at the next opportunity. **Backup now** saves an independent manual copy. Scheduled copies, manual copies and pre-restore safety copies are kept in `data/backups/`; the retention rule prunes only scheduled/legacy daily database backups. Daily CSV snapshots retain the existing 30-day policy. The main transaction ledger is never pruned.
+
+### Restore a database
+
+Download a current copy first. Select a saved copy or upload a compatible Flower Ledger V2 SQLite database (maximum 32 MB). Click **Preview restore** to validate its schema, integrity, records and cycle totals without changing stock. Confirm explicitly to replace the entire ledger with the selected snapshot. Changes after that snapshot are not merged, and the previous live database is automatically saved as a separate `pre-restore-*.db` copy. If the live ledger changes after preview or the preview expires, preview again. Pending phone confirmations are discarded on restore to prevent stale deductions. The separate backup schedule, Docker credentials and local address are unchanged. Restore copies validated table data atomically into the existing schema, rather than installing uploaded database schema or executable SQL. Keep separate off-device copies.
+
+Currency output rounds to the nearest penny with half-penny ties away from zero (Excel ROUND). Costs are aggregated before rounding, so fractional-penny transaction values remain intact. The UI, receipts, CSVs and kiosk use this policy.
 
 - transactions.csv
 - inventory.csv

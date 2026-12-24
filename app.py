@@ -54,7 +54,7 @@ def ledger_action(c):
 
 @contextmanager
 def db(write=False,track=False):
-    with closing(sqlite3.connect(DB, timeout=30)) as c:
+    with database_gate(), closing(sqlite3.connect(DB, timeout=30)) as c:
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         with c:
@@ -62,6 +62,14 @@ def db(write=False,track=False):
             if write and track:
                 with ledger_action(c): yield c
             else: yield c
+
+@contextmanager
+def database_gate(exclusive=False):
+    # All worker transactions participate; restores also hold the maintenance
+    # lock, so no scan, CSV snapshot or backup can race the replacement.
+    with open(ROOT / ".database.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
 
 @contextmanager
 def maintenance_lock():
@@ -146,6 +154,7 @@ def kiosk_secret(c):
 
 @app.before_request
 def protect_requests():
+    if request.endpoint=="restore_preview": request.max_content_length=33*1024*1024
     # Keep previously issued kiosk links revocable even without a dashboard login.
     if request.endpoint in ("kiosk_view","kiosk_data") and request.view_args.get("token") is not None:
         token=request.view_args["token"]
@@ -660,7 +669,7 @@ def deduct_in(c,field,value,kind,amount=1,receipt=False,preview=False):
     if preview: return reply("Awaiting confirmation",200,{"result":"pending","product":p["id"]})
     remaining=p["remaining"]-amount
     c.execute("UPDATE products SET remaining=? WHERE id=?",(remaining,p["id"]))
-    event_id=record(c,p,kind,-amount,p["remaining"],remaining,p["price"]*amount/p["start_units"])
+    event_id=record(c,p,kind,-amount,p["remaining"],remaining,money_ratio(p["price"],amount,p["start_units"]))
     return reply(f"{p['name']}: {amount/2:g}g recorded. {remaining/2:g}g remaining",200,{"result":"recorded","event":event_id},remaining/2)
 
 SCAN_CONFIRM_TTL=600
@@ -764,9 +773,9 @@ def scan_confirmation(token,status_only=False):
                     payload={"result":"empty","product":p["id"]}; result="empty"
                 else:
                     pending=dict(name=p["name"],tag=p["tag"],remaining=p["remaining"]/2,capacity=p["start_units"]/2,
-                                 after=(p["remaining"]-1)/2,cost=p["price"]/p["start_units"],
+                                 after=(p["remaining"]-1)/2,cost=money_ratio(p["price"],1,p["start_units"]),
                                  can_deduct_one=p["remaining"]>=2,after_one=(p["remaining"]-2)/2,
-                                 cost_one=2*p["price"]/p["start_units"])
+                                 cost_one=money_ratio(p["price"],2,p["start_units"]))
     try:
         if result=="recorded":
             with db() as c:
@@ -778,7 +787,7 @@ def scan_confirmation(token,status_only=False):
                 stamp=datetime.fromisoformat(event["time"]).replace(tzinfo=timezone.utc).astimezone(TZ)
                 receipt=dict(name=event["product_name"],deducted=-event["delta"]/2,
                     remaining=event["after_units"]/2,capacity=event["start_snapshot"]/2,
-                    cost=event["cost"],value=event["price_snapshot"]*event["after_units"]/event["start_snapshot"],
+                    cost=event["cost"],value=money_ratio(event["price_snapshot"],event["after_units"],event["start_snapshot"]),
                     tag=event["tag_snapshot"],time=stamp.strftime("%d %b %Y · %H:%M:%S"))
         elif result in ("empty","insufficient","duplicate"):
             with db() as c:
@@ -1129,7 +1138,7 @@ def scheduled_cycles(anchor,today,daily,purchases,manual_cycles,expenses=()):
         if start<=d<=today:
             n=(d-start).days//28
             usage_by_index[n][0]+=amounts[0]
-            usage_by_index[n][1]+=amounts[1]
+            usage_by_index[n][1]=money_sum((usage_by_index[n][1],amounts[1]))
     purchase_by_index=defaultdict(list)
     for p in purchases:
         if p["purchased"]:
@@ -1152,7 +1161,7 @@ def scheduled_cycles(anchor,today,daily,purchases,manual_cycles,expenses=()):
         purchase_items=sorted(purchase_by_index[n],key=lambda p:(p["date"],p["id"]))
         expense_items=sorted(expenses_by_index[n],key=lambda x:(x["date"],x["id"]))
         ordered=sum(p["grams"] for p in purchase_items)
-        spend=sum(p["price"] for p in purchase_items)
+        spend=money_sum(p["price"] for p in purchase_items)
         prescription=(first-timedelta(days=1)).isoformat()
         prescription_end=(last-timedelta(days=1)).isoformat()
         other=sum(x["pence"] for x in expense_items)/100
@@ -1255,7 +1264,7 @@ def dataset(c):
         e["cancelled"]=bool(p.get("cancelled",0))
         e["is_usage"]=not e["cancelled"] and not e["undone"] and is_deduction(e)
         e["usage_units"]=-e["delta"] if e["is_usage"] else 0
-        e["usage_cost"]=(e["cost"] if e["cost"] is not None else (p.get("price",0)*e["usage_units"]/p.get("start_units",20))) if e["is_usage"] else 0
+        e["usage_cost"]=(e["cost"] if e["cost"] is not None else (money_ratio(p.get("price",0),e["usage_units"],p.get("start_units",20)))) if e["is_usage"] else 0
         e["estimated_cost"]=e["is_usage"] and e["cost"] is None
         e["archived"]=p.get("archived",0)
     for p in products:
@@ -1276,7 +1285,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     purchases=[p for p in products if not p["import_opening"]]
     dated_report_purchases=report_purchases(products)
     remaining=sum(p["remaining"]/2 for p in active)
-    value=sum(p["price"]*p["remaining"]/p["start_units"] for p in active)
+    value=money_sum(money_ratio(p["price"],p["remaining"],p["start_units"]) for p in active)
     daily=defaultdict(lambda:[0,0.0])
     monthly=defaultdict(lambda:dict(purchase=0.0,purchased_g=0,usage=0.0,cost=0.0,expenses=0.0))
     catalog={}
@@ -1285,26 +1294,26 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         k=product_key(p["name"])
         item=catalog.setdefault(k,dict(name=p["name"],count=0,grams=0,cost=0,remaining=0,rating=0,manufacturer=p["manufacturer"],price_min=None,price_max=None,times_ordered=p["times_ordered"],opening_orders=p["opening_orders"],orders_since_reference=p["orders_since_reference"]))
         if not p["import_opening"]:
-            item["count"]+=1; item["grams"]+=p["start_units"]/2; item["cost"]+=p["price"]
+            item["count"]+=1; item["grams"]+=p["start_units"]/2; item["cost"]=money_sum((item["cost"],p["price"]))
         item["remaining"]+=p["remaining"]/2 if not p["archived"] else 0
         item["rating"]=max(item["rating"],p["rating"] or 0)
-        ppg=p["price"]*2/p["start_units"]
+        ppg=money_ratio(p["price"],2,p["start_units"])
         item["price_min"]=ppg if item["price_min"] is None else min(item["price_min"],ppg)
         item["price_max"]=ppg if item["price_max"] is None else max(item["price_max"],ppg)
         # Spreadsheet references are eligible once explicitly dated, through today.
         # Undated references are never inferred to be new purchases.
         if p["import_opening"] and (not p["purchased"] or p["purchased"]>iso): continue
         if p["purchased"]:
-            m=monthly[p["purchased"][:7]]; m["purchase"]+=p["price"]; m["purchased_g"]+=p["start_units"]/2
-        else: unknown_purchases+=p["price"]
+            m=monthly[p["purchased"][:7]]; m["purchase"]=money_sum((m["purchase"],p["price"])); m["purchased_g"]+=p["start_units"]/2
+        else: unknown_purchases=money_sum((unknown_purchases,p["price"]))
     for e in events:
         if e["is_usage"]:
             amount=e["usage_units"]/2
-            d=daily[e["day"]]; d[0]+=amount; d[1]+=e["usage_cost"]
-            m=monthly[e["day"][:7]]; m["usage"]+=amount; m["cost"]+=e["usage_cost"]
+            d=daily[e["day"]]; d[0]+=amount; d[1]=money_sum((d[1],e["usage_cost"]))
+            m=monthly[e["day"][:7]]; m["usage"]+=amount; m["cost"]=money_sum((m["cost"],e["usage_cost"]))
     for x in expenses: monthly[x["date"][:7]]["expenses"]+=x["pence"]/100
     def window(start,end):
-        v=[a for d,a in daily.items() if start<=d<=end]; return sum(a[0] for a in v),sum(a[1] for a in v)
+        v=[a for d,a in daily.items() if start<=d<=end]; return sum(a[0] for a in v),money_sum(a[1] for a in v)
     first=min([e["day"] for e in events if e["day"]<=iso]+[p["purchased"] for p in products if p["purchased"] and p["purchased"]<=iso]+[iso])
     tracked=max(1,(today-date.fromisoformat(first)).days+1)
     avg_days=min(7,tracked)
@@ -1344,7 +1353,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
     completed_cycles=[x for x in schedule_reports if x["status"]=="Previous"]
     recorded_cycles=[x for x in schedule_reports if x["status"]!="Upcoming"]
     cycle_average=(sum(x["purchase_cost"] for x in completed_cycles)/len(completed_cycles) if completed_cycles else None)
-    flower=sum(p["price"] for p in purchases); extra=sum(x["pence"] for x in expenses)/100
+    flower=money_sum(p["price"] for p in purchases); extra=sum(x["pence"] for x in expenses)/100
     purchase_cutoff=purchase_baseline["cutoff_product_id"] if purchase_baseline else 0
     historical_purchase_total=Decimal(purchase_baseline["total_pence"])/100 if purchase_baseline else Decimal(0)
     new_purchase_total=sum((Decimal(str(p["price"])).quantize(Decimal(".01"),rounding=ROUND_HALF_UP) for p in purchases if p["id"]>purchase_cutoff),Decimal(0))
@@ -1366,7 +1375,7 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
             matches=[e for e in by_product[p["id"]] if e["day"]<=end_day]
             if not matches: unknown+=1; continue
             e=matches[0]; known+=1
-            balance+=e["after_units"]/2; balance_value+=e["price_snapshot"]*e["after_units"]/e["start_snapshot"]
+            balance+=e["after_units"]/2; balance_value=money_sum((balance_value,money_ratio(e["price_snapshot"],e["after_units"],e["start_snapshot"])))
         return dict(balance=balance if known else None,balance_value=balance_value if known else None,known=known,unknown=unknown)
     for x in schedule_reports:
         x.update(balance_at(min(iso,x["end"])) if x["status"]!="Upcoming" else dict(balance=None,balance_value=None,known=None,unknown=None))
@@ -1383,13 +1392,13 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         end_day=min(today,date.fromisoformat(k+"-01").replace(day=monthrange(int(k[:4]),int(k[5:]))[1])).isoformat()
         m.update(balance_at(end_day))
         a=annual[k[:4]]
-        for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]+=m[field]
+        for field in ("purchase","purchased_g","usage","cost","expenses"): a[field]=money_sum((a[field],m[field]))
     finance_bars=[dict(label=date.fromisoformat(x["start"]).strftime("%d %b %y"),amount=x["purchase_cost"]) for x in recorded_cycles[-12:]]
     return dict(finance_bars=finance_bars,finance_peak=max([1]+[b["amount"] for b in finance_bars]),today=iso,remaining=remaining,value=value,active=active,monthly=dict(sorted(monthly.items(),reverse=True)),annual=dict(sorted(annual.items(),reverse=True)),daily=daily,
         catalog=sorted(catalog.values(),key=lambda x:x["name"].casefold()),repeat_count=max(0,len(purchases)-len({p["name"].casefold() for p in purchases})), unknown_purchases=unknown_purchases,undated_count=sum(not p["purchased"] for p in purchases),
         average=average,avg_days=avg_days,daily_cost=daily_cost,stock_days=remaining/average if average else None,
         today_use=today_use,week=week,month_use=month_use,year_use=year_use,all_use=all_use,baseline=baseline,historical_grams=historical_grams,lifetime_app_usage=lifetime_app_usage,lifetime_usage=lifetime_usage,month_cost=month_cost,year_cost=year_cost,all_cost=all_cost,purchase_baseline=purchase_baseline,historical_purchase_total=historical_purchase_total,new_purchase_total=new_purchase_total,lifetime_purchase_total=lifetime_purchase_total,total_orders=sum(x["times_ordered"] for x in catalog.values()),
-        active_count=len(active),container_count=len(products),purchase_count=len(purchases),unassigned_count=sum(not p["tag"] for p in active),import_count=sum(p["import_opening"] for p in products),ledger_value=sum(p["price"] for p in purchases)+sum(p["price"]*p["remaining"]/p["start_units"] for p in products if p["import_opening"]),flower=flower,extra=extra,months_active=months_active,
+        active_count=len(active),container_count=len(products),purchase_count=len(purchases),unassigned_count=sum(not p["tag"] for p in active),import_count=sum(p["import_opening"] for p in products),ledger_value=money_sum([p["price"] for p in purchases]+[money_ratio(p["price"],p["remaining"],p["start_units"]) for p in products if p["import_opening"]]),flower=flower,extra=extra,months_active=months_active,
         monthly_average=(sum(x["purchase"] for k,x in monthly.items() if k<=iso[:7])/months_active if months_active else None),
         cycle=cycle,cycle_use=cycle_use,cycle_cost=cycle_cost,next_delivery=next_delivery,days_to=days_to,schedule_start=schedule,schedule_reports=schedule_reports,next_cycle_start=next_cycle_start,completed_cycles=len(completed_cycles),recorded_cycles=recorded_cycles,cycle_average=cycle_average,
         projected=remaining-average*forecast_days if forecast_days is not None and average else None,
@@ -1399,8 +1408,8 @@ def summarize(data, baseline=None, schedule=None, purchase_baseline=None):
         year_expenses=sum(x["expenses"] for k,x in monthly.items() if k.startswith(iso[:4]) and k<=iso[:7]),
         month_purchase=monthly.get(iso[:7],{}).get("purchase",0),month_expenses=monthly.get(iso[:7],{}).get("expenses",0),
         legacy=sum(e["is_usage"] and e["kind"]=="legacy" for e in events),
-        reconciliation=sum(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"] for p in purchases),
-        all_remaining_value=sum(p["price"]*p["remaining"]/p["start_units"] for p in products))
+        reconciliation=money_sum(money_ratio(p["price"],p["start_units"]-p["remaining"],p["start_units"]) for p in purchases),
+        all_remaining_value=money_sum(money_ratio(p["price"],p["remaining"],p["start_units"]) for p in products))
 
 def csv_safe(v):
     if v is None: return ""
@@ -1415,7 +1424,11 @@ def csv_bytes(headers,rows):
     return out.getvalue().encode("utf-8-sig")
 
 def grams(v): return None if v is None else v/2
-def cash(v): return None if v is None else f"{v:.2f}"
+def money_decimal(v): return Decimal(str(v))
+def money_sum(values): return float(sum((money_decimal(v) for v in values),Decimal(0)))
+@app.template_filter("money_ratio")
+def money_ratio(price,units,start): return float(money_decimal(price)*units/start)
+def cash(v): return None if v is None else format(money_decimal(v).quantize(Decimal(".01"),rounding=ROUND_HALF_UP),".2f")
 
 def transaction_csv(events):
     return csv_bytes(["Transaction ID","Timestamp UTC","Local date (UK)","Container ID","Product at event","Current product label (reference)",
@@ -1424,7 +1437,7 @@ def transaction_csv(events):
         "Price per gram GBP at event","Recorded usage cost GBP (signed)","Estimated historical usage cost GBP","Reversed","Reverses transaction ID","Purchase cycle ID at event","Notes","Cancelled container","Original change grams (audit only)","Original usage cost GBP (audit only)"],
         ((e["id"],e["time"],e["day"],e["product"],e["product_name"],e["display_name"],e["kind"],e["tag_snapshot"],e["manufacturer_snapshot"],
           e["thc_snapshot"],e["cbd_snapshot"],e["batch_snapshot"],grams(e["start_snapshot"]),grams(e["before_units"]),0 if e["cancelled"] else grams(e["delta"]),
-          grams(e["after_units"]),cash(e["price_snapshot"]),cash(e["price_snapshot"]*2/e["start_snapshot"]) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
+          grams(e["after_units"]),cash(e["price_snapshot"]),cash(money_ratio(e["price_snapshot"],2,e["start_snapshot"])) if e["price_snapshot"] is not None and e["start_snapshot"] else None,
           cash(0) if e["cancelled"] else cash(e["cost"]),cash(e["usage_cost"]) if e["estimated_cost"] else None,"Yes" if e["undone"] else "No",e["reverses"],e["cycle_snapshot"],e["detail"],"Yes" if e["cancelled"] else "No",grams(e["delta"]),cash(e["cost"])) for e in reversed(events)))
 
 def exports(data, history=(), schedule=None, purchase_history=()):
@@ -1433,10 +1446,10 @@ def exports(data, history=(), schedule=None, purchase_history=()):
     result={"transactions.csv":transaction_csv(events)}
     result["inventory.csv"]=csv_bytes(["Container ID","Product","Original NFC tag","Manufacturer","THC %","CBD %","Batch","Rating 0-5","Purchase date","Purchase cycle ID","Starting grams","Remaining grams","Balance basis","Last measured grams","Last measurement UTC","Net stock reduction grams","Price GBP","Price per gram GBP","Net stock reduction value GBP","Remaining value GBP","Archived","Notes","Times ordered","Restocked from container ID"],
         ((p["id"],p["name"],p["original_tag"],p["manufacturer"],p["thc"],p["cbd"],p["batch"],p["rating"],p["purchased"],p["cycle_id"],
-          grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]) if not p["import_opening"] else None,cash(p["price"]),cash(p["price"]*2/p["start_units"]),
-          cash(p["price"]*(p["start_units"]-p["remaining"])/p["start_units"]) if not p["import_opening"] else None,cash(p["price"]*p["remaining"]/p["start_units"]),bool(p["archived"]),p["notes"],p["times_ordered"],p["restocked_from"]) for p in products))
+          grams(p["start_units"]),grams(p["remaining"]),p["balance_basis"],grams(p["measured_units"]),p["measured_time"],grams(p["start_units"]-p["remaining"]) if not p["import_opening"] else None,cash(p["price"]),cash(money_ratio(p["price"],2,p["start_units"])),
+          cash(money_ratio(p["price"],p["start_units"]-p["remaining"],p["start_units"])) if not p["import_opening"] else None,cash(money_ratio(p["price"],p["remaining"],p["start_units"])),bool(p["archived"]),p["notes"],p["times_ordered"],p["restocked_from"]) for p in products))
     result["purchases.csv"]=csv_bytes(["Container ID","Purchase date","Purchase cycle ID","Product","Manufacturer","Batch","THC %","CBD %","Purchased grams","Purchase cost GBP","Price per gram GBP","Rating","Notes","Restocked from container ID","Purchase source"],
-        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(p["price"]*2/p["start_units"]),p["rating"],p["notes"],p["restocked_from"],purchase_source(p)) for p in report_purchases(products)))
+        ((p["id"],p["purchased"],p["cycle_id"],p["name"],p["manufacturer"],p["batch"],p["thc"],p["cbd"],grams(p["start_units"]),cash(p["price"]),cash(money_ratio(p["price"],2,p["start_units"])),p["rating"],p["notes"],p["restocked_from"],purchase_source(p)) for p in report_purchases(products)))
     result["workbook_reference.csv"]=csv_bytes(["Container ID","Product","Source row","Order QTY","Price GBP","Original remaining grams","Original cost GBP","Tried","Second cost GBP","Good","Opening valuation basis"],((p["id"],p["name"],p["ref"]["row"],p["ref"]["order_qty"],p["ref"]["current_price"],p["ref"]["raw_remaining"],p["ref"]["original_cost"],p["ref"]["tried"],p["ref"]["repeat_cost"],p["ref"]["good"],p["ref"]["valuation_basis"]) for p in products if p["ref"]))
     result["prescriptions.csv"]=csv_bytes(["Cycle ID","Start","End (inclusive)","Next delivery","Allowance grams","Container purchases assigned grams","Recorded cycle usage grams","Purchase value GBP","Recorded usage value GBP","Notes"],
         ((x["id"],x["start"],x["end"],x["delivery"],grams(x["allowance_units"]),x["ordered"],x["used"],cash(x["purchase_cost"]),cash(x["usage_cost"]),x["notes"]) for x in s["cycle_reports"]))
@@ -1481,23 +1494,229 @@ def atomic_write(path,payload):
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
-def maintain():
-    # Serialize refreshes so simultaneous scans cannot publish an older snapshot over a newer one.
+# Backup scheduling is local to this installation, not overwritten by restored
+# ledger files. The existing maintenance worker checks every minute.
+BACKUP_DEFAULTS=dict(frequency="daily",weekday=0,monthday=1,at="00:00",retention=30,last_slot=None)
+RESTORE_LIMIT=32*1024*1024
+RESTORE_TTL=900
+BACKUP_NAME=re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|(?:scheduled|manual|pre-restore)-[0-9]{8}T[0-9]{6}(?:-[a-f0-9]{8})?)\.db")
+
+def backup_folder():
+    folder=ROOT/"backups"; folder.mkdir(exist_ok=True,mode=0o700); return folder
+
+def backup_config():
+    path=ROOT/"backup-settings.json"
+    if not path.exists(): return dict(BACKUP_DEFAULTS)
+    return {**BACKUP_DEFAULTS,**json.loads(path.read_text())}
+
+def save_backup_config(config):
+    atomic_write(ROOT/"backup-settings.json",json.dumps(config,sort_keys=True).encode())
+
+def backup_slots(config,instant):
+    """Return latest due and next UTC instants, interpreting the clock in UK time."""
+    local=instant.astimezone(TZ); today=local.date()
+    hour,minute=map(int,config["at"].split(":"))
+    def slot(day):
+        return datetime(day.year,day.month,day.day,hour,minute,tzinfo=TZ).astimezone(timezone.utc)
+    freq=config["frequency"]
+    if freq=="daily":
+        days=[today+timedelta(days=n) for n in (-1,0,1)]
+    elif freq=="weekly":
+        day=today-timedelta(days=(today.weekday()-config["weekday"])%7)
+        days=[day+timedelta(days=n*7) for n in (-1,0,1)]
+    else:
+        days=[]
+        for offset in (-1,0,1):
+            month_index=today.year*12+today.month-1+offset
+            year,month=divmod(month_index,12); month+=1
+            days.append(date(year,month,min(config["monthday"],monthrange(year,month)[1])))
+    slots=[slot(day) for day in days]
+    return max(x for x in slots if x<=instant),min(x for x in slots if x>instant)
+
+def slot_key(instant): return instant.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S")
+
+def backup_files():
+    return sorted((p for p in backup_folder().iterdir() if p.is_file() and not p.is_symlink() and BACKUP_NAME.fullmatch(p.name)),
+                  key=lambda p:(p.stat().st_mtime,p.name),reverse=True)
+
+def backup_info():
     with maintenance_lock():
+        config=backup_config(); due,next_slot=backup_slots(config,now())
+        files=backup_files()
+        return dict(config=config,count=len(files),files=[dict(name=p.name,size=p.stat().st_size,
+            timestamp=datetime.fromtimestamp(p.stat().st_mtime,TZ).strftime("%d %b %Y %H:%M")) for p in files],
+            last=datetime.fromtimestamp(files[0].stat().st_mtime,TZ).strftime("%d %b %Y %H:%M") if files else "None yet",
+            next="Due now (next maintenance check)" if (config["last_slot"] or "")<slot_key(due) else next_slot.astimezone(TZ).strftime("%d %b %Y %H:%M"))
+
+def prune_backups(config):
+    # Manual and pre-restore safety copies are never silently removed.
+    scheduled=[p for p in backup_files() if p.name.startswith("scheduled-") or re.fullmatch(r"\d{4}-\d{2}-\d{2}\.db",p.name)]
+    for p in scheduled[config["retention"]:]: p.unlink()
+
+def make_named_backup(kind,instant=None):
+    instant=instant or now()
+    suffix="" if kind=="scheduled" else "-"+secrets.token_hex(4)
+    path=backup_folder()/f"{kind}-{slot_key(instant)}{suffix}.db"
+    if not path.exists(): atomic_backup(path)
+    return path
+
+def scheduled_backup():
+    config=backup_config(); due,_=backup_slots(config,now()); key=slot_key(due)
+    if (config["last_slot"] or "")<key:
+        make_named_backup("scheduled",due)
+        config["last_slot"]=key; save_backup_config(config)
+    prune_backups(config)
+
+def restore_staging():
+    folder=ROOT/".restore-staging"; folder.mkdir(exist_ok=True,mode=0o700); return folder
+
+def clean_restore_staging():
+    for path in restore_staging().glob("*.db"):
+        if path.stat().st_mtime<time.time()-RESTORE_TTL: path.unlink(missing_ok=True)
+
+def maintain():
+    # Serialize refreshes so simultaneous scans cannot publish older snapshots.
+    with maintenance_lock():
+        scheduled_backup()
+        clean_restore_staging()
         folder=ROOT/"csv"; folder.mkdir(exist_ok=True,mode=0o700)
-        backups=ROOT/"backups"; backups.mkdir(exist_ok=True,mode=0o700)
-        day=local_today().isoformat()
-        if not (backups/f"{day}.db").exists():
-            atomic_backup(backups/f"{day}.db")
-        # Derive both current CSVs and daily CSV snapshots from a single DB read transaction.
+        backups=backup_folder(); day=local_today().isoformat()
         with db() as c: result=exports(dataset(c),historical_imports(c),schedule_start(c),historical_purchase_imports(c))
         daily_folder=backups/day; daily_folder.mkdir(exist_ok=True,mode=0o700)
         for filename,payload in result.items():
             atomic_write(folder/filename,payload)
             atomic_write(daily_folder/filename,payload)
         import shutil
-        for path in sorted(backups.glob("????-??-??.db"))[:-30]: path.unlink()
         for path in sorted(p for p in backups.glob("????-??-??") if p.is_dir())[:-30]: shutil.rmtree(path)
+
+@app.post("/backup/settings")
+def backup_settings():
+    freq=request.form.get("frequency")
+    at=request.form.get("at","")
+    try:
+        weekday=int(request.form.get("weekday","0")); monthday=int(request.form.get("monthday","1")); retention=int(request.form.get("retention","30"))
+        if freq not in ("daily","weekly","monthly") or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",at) or not 0<=weekday<=6 or not 1<=monthday<=31 or not 1<=retention<=365: raise ValueError
+    except ValueError: abort(400,"Invalid backup schedule")
+    with maintenance_lock():
+        config=dict(frequency=freq,at=at,weekday=weekday,monthday=monthday,retention=retention,last_slot=None)
+        # New schedules take effect from their next occurrence, not a past slot.
+        config["last_slot"]=slot_key(backup_slots(config,now())[0])
+        save_backup_config(config)
+    flash("Backup schedule saved. Missed backups will catch up when the Pi is running.")
+    return redirect(url_for("home",tab="settings",_anchor="backup-settings"))
+
+@app.post("/backup/now")
+def backup_now():
+    with maintenance_lock():
+        with database_gate(): path=make_named_backup("manual")
+    flash(f"Backup saved: {path.name}")
+    return redirect(url_for("home",tab="settings",_anchor="backup-settings"))
+
+def named_backup(name):
+    if not BACKUP_NAME.fullmatch(name): abort(404)
+    path=backup_folder()/name
+    if not path.is_file() or path.is_symlink(): abort(404)
+    return path
+
+@app.get("/backup/file/<name>")
+def backup_file(name):
+    with maintenance_lock():
+        path=named_backup(name)
+        return Response(path.read_bytes(),mimetype="application/octet-stream",headers={"Content-Disposition":f'attachment; filename="{name}"'})
+
+def restore_serializer(): return URLSafeTimedSerializer(app.secret_key,salt="database-restore-v1")
+
+def open_restore(path):
+    c=sqlite3.connect(path.resolve().as_uri()+"?mode=ro&immutable=1",uri=True,timeout=10)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA trusted_schema=OFF")
+    c.execute("PRAGMA query_only=ON")
+    return c
+
+def schema_columns(c):
+    return {r[0]:{col[1]: (col[2].upper(),col[5]) for col in c.execute('PRAGMA table_info("'+r[0].replace('"','""')+'")')}
+            for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+
+def validate_database_restore(source,live):
+    """Validate compatible ledger data; never install uploaded SQL schema."""
+    if source.stat().st_size>RESTORE_LIMIT or source.stat().st_size<100: raise ValueError("Invalid database size")
+    with source.open("rb") as f:
+        if f.read(16)!=b"SQLite format 3\x00": raise ValueError("Not a SQLite database")
+    with closing(open_restore(source)) as c:
+        if c.execute("PRAGMA integrity_check").fetchall()[0][0]!="ok": raise ValueError("Database integrity check failed")
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type IN ('view','trigger') OR (type='table' AND upper(sql) LIKE 'CREATE VIRTUAL TABLE%')").fetchone(): raise ValueError("Unexpected database objects")
+        expected=schema_columns(live)
+        if schema_columns(c)!=expected: raise ValueError("Backup is not compatible with this Flower Ledger version")
+        if c.execute("PRAGMA foreign_key_check").fetchone(): raise ValueError("Invalid foreign keys")
+        if c.execute("SELECT 1 FROM products WHERE name IS NULL OR typeof(remaining)!='integer' OR typeof(start_units)!='integer' OR remaining<0 OR start_units<=0 OR remaining>start_units OR price IS NULL OR price<0 OR abs(price)>100000 LIMIT 1").fetchone(): raise ValueError("Invalid stock or price")
+        if c.execute("SELECT 1 FROM events e LEFT JOIN products p ON p.id=e.product WHERE p.id IS NULL OR typeof(e.delta)!='integer' LIMIT 1").fetchone(): raise ValueError("Invalid transaction references")
+        data=dataset(c); hist=historical_imports(c); purchases=historical_purchase_imports(c); schedule=schedule_start(c)
+        summary=summarize(data,hist[0] if hist else None,schedule,purchases[0] if purchases else None)
+        exports(data,hist,schedule,purchases)
+        return dict(products=len(data[0]),transactions=len(data[1]),remaining=summary["remaining"],cycle_use=summary["cycle_use"],cycle_cost=summary["cycle_cost"])
+
+@app.post("/restore/preview")
+def restore_preview():
+    with maintenance_lock():
+        clean_restore_staging()
+        nonce=secrets.token_hex(24); stage=restore_staging()/(nonce+".db")
+        try:
+            if request.form.get("saved"):
+                source=named_backup(request.form["saved"])
+                filename=source.name
+                with source.open("rb") as f: content=f.read(RESTORE_LIMIT+1)
+            else:
+                upload=request.files.get("database")
+                if not upload or not upload.filename: abort(400,"Select a database backup")
+                filename=Path(upload.filename).name[:150]
+                content=upload.stream.read(RESTORE_LIMIT+1)
+            if len(content)>RESTORE_LIMIT: raise ValueError("Backup exceeds 32 MB")
+            atomic_write(stage,content)
+            with db() as live:
+                preview=validate_database_restore(stage,live)
+                revision=live_revision(live)
+            token=restore_serializer().dumps(dict(nonce=nonce,digest=hashlib.sha256(content).hexdigest(),revision=revision))
+        except (ValueError,sqlite3.Error,KeyError,TypeError,ArithmeticError,OSError) as e:
+            stage.unlink(missing_ok=True); abort(400,"Backup validation failed: "+str(e))
+    return render_template("restore_preview.html",preview=preview,filename=filename,token=token,csrf=CSRF)
+
+@app.post("/restore/confirm")
+def restore_confirm():
+    try:
+        payload=restore_serializer().loads(request.form.get("token",""),max_age=RESTORE_TTL)
+        nonce=payload["nonce"]
+        if not re.fullmatch(r"[a-f0-9]{48}",nonce): raise ValueError
+    except (BadSignature,KeyError,ValueError,TypeError): abort(400,"Restore preview expired or invalid")
+    if request.form.get("confirm")!="restore": abort(400,"Explicit restore confirmation required")
+    with maintenance_lock(), database_gate(exclusive=True):
+        stage=restore_staging()/(nonce+".db")
+        if not stage.is_file() or hashlib.sha256(stage.read_bytes()).hexdigest()!=payload["digest"]: abort(409,"Restore preview is no longer available")
+        try:
+            with closing(sqlite3.connect(DB,timeout=30)) as live:
+                live.row_factory=sqlite3.Row
+                if live_revision(live)!=payload["revision"]: abort(409,"The live ledger changed since preview. Preview the restore again.")
+                validate_database_restore(stage,live)
+                safety=make_named_backup("pre-restore")
+                # Copy only compatible table data into the existing trusted schema.
+                # Single SQLite transaction: any error leaves the live database intact.
+                with closing(open_restore(stage)) as source, live:
+                    live.execute("BEGIN IMMEDIATE")
+                    tables=schema_columns(live)
+                    for table,columns in tables.items():
+                        names=",".join('"'+name+'"' for name in columns)
+                        live.execute(f'DELETE FROM "{table}"')
+                        if table!="pending_scans":
+                            live.executemany(f'INSERT INTO "{table}" ({names}) VALUES ({",".join("?" for _ in columns)})',
+                                             source.execute(f'SELECT {names} FROM "{table}"'))
+                    # Force a live dashboard refresh even if the backup has the same IDs/counts.
+                    live.execute("INSERT INTO settings(key,value) VALUES('restore_revision',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(secrets.token_hex(16),))
+                    if live.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise ValueError("Restored database failed integrity check")
+        except (ValueError,sqlite3.Error,KeyError,TypeError,ArithmeticError,OSError) as e:
+            abort(400,"Restore failed; original ledger retained: "+str(e))
+        try: stage.unlink(missing_ok=True)
+        except OSError: log.exception("Unable to remove consumed restore staging file")
+    flash(f"Database restored. Previous ledger saved as {safety.name}.")
+    return redirect(url_for("home",tab="overview"))
 
 def filter_events(events):
     search=request.args.get("q","").strip().casefold(); start=request.args.get("from",""); end=request.args.get("to",""); kind=request.args.get("kind","")
@@ -1519,12 +1738,12 @@ def download(filename):
 
 @app.get("/backup")
 def backup():
-    with tempfile.TemporaryDirectory() as d:
+    with maintenance_lock(), database_gate(), tempfile.TemporaryDirectory() as d:
         p=Path(d)/"tracker.db"; atomic_backup(p); content=p.read_bytes()
     return Response(content,mimetype="application/octet-stream",headers={"Content-Disposition":"attachment; filename=tracker.db"})
 
 @app.template_filter("gbp")
-def gbp(v): return "—" if v is None else f"£{v:,.2f}"
+def gbp(v): return "—" if v is None else "£"+format(money_decimal(v).quantize(Decimal(".01"),rounding=ROUND_HALF_UP),",.2f")
 @app.template_filter("g")
 def fmt_g(v): return "—" if v is None else f"{v:,.2f}".rstrip("0").rstrip(".")+"g"
 @app.template_filter("num")
@@ -1551,6 +1770,9 @@ def live_revision(c):
         changes.append(tuple(c.execute(f"SELECT COUNT(*),COALESCE(MAX(id),0) FROM {table}").fetchone()))
     changes.extend([tuple(r) for r in c.execute("SELECT * FROM cycles ORDER BY id")])
     changes.extend([tuple(r) for r in c.execute("SELECT key,value FROM settings ORDER BY key")])
+    # Detect reconciled historical edits even when counts and maximum IDs match.
+    changes.extend(tuple(r) for r in c.execute("SELECT id,remaining,price,tag,archived,cancelled FROM products ORDER BY id"))
+    changes.extend(tuple(r) for r in c.execute("SELECT id,delta,cost,undone,time FROM events ORDER BY id"))
     return hashlib.sha256(json.dumps(changes,ensure_ascii=False).encode()).hexdigest()
 
 def live_clock(s,revision):
@@ -1625,7 +1847,7 @@ def kiosk_snapshot(summary_only):
         today_use=s["today_use"],cycle_use=s["cycle_use"] if cycle else None,summary_only=summary_only)
     if not summary_only:
         result.update(stock_value=s["value"],daily_cost=v["daily_cost"],cycle_purchases=cycle["purchase_cost"] if cycle else None,
-            cycle_usage_value=s["cycle_cost"] if cycle else None,
+            cycle_usage_value=float(cash(s["cycle_cost"])) if cycle else None,
             average=v["average"],projected=max(0,v["projected"]) if v["projected"] is not None else None,
             jars=[dict(name=p["name"],remaining=p["remaining"]/2,capacity=p["start_units"]/2) for p in stocked],
             more_jars=0)
@@ -1704,7 +1926,7 @@ def home():
     return render_template("dashboard.html",tab=tab,s=s,products=products,container_tiles=empty_tiles,selected_container=selected_container,product_links=product_jump_links(empty_tiles),tags=tags,new_defaults=new_defaults,events=filtered[(page-1)*50:page*50],
         cycles=cycles,expenses=expenses,bars=bars,peak=peak,period=period,csrf=CSRF,query=query,page=page,pages=pages,count=len(filtered),
         suggested_start=suggested_start,suggested_end=suggested_end,suggested_delivery=suggested_delivery,kiosk_key=kiosk_key,
-        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_purchases.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_count=len(list((ROOT/"backups").glob("????-??-??.db"))),
+        scan_url=request.host_url+"scan",files=["transactions.csv","inventory.csv","purchases.csv","prescriptions.csv","expenses.csv","current_cycle_purchases.csv","current_cycle_spending.csv","monthly_reports.csv","annual_reports.csv","daily_reports.csv","workbook_reference.csv","lifetime_usage.csv","lifetime_purchases.csv","order_counts.csv","prescription_schedule.csv"],backup_ui=backup_info() if tab=="settings" else None,
         legacy_allowance=old_allowance["value"] if old_allowance else None,clock=clock,countdown=countdown)
 
 if __name__=="__main__":
