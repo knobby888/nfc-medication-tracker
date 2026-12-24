@@ -1548,6 +1548,9 @@ class TrackerTests(unittest.TestCase):
         page=self.client.get('/kiosk/'+key)
         self.assertEqual(page.status_code,200)
         self.assertIn('Legacy flower',page.text)
+        self.assertIn('Daily recorded average',page.text)
+        self.assertIn('Stock at next delivery',page.text)
+        self.assertNotIn('Cycle purchases',page.text)
         self.assertIn('X-Frame-Options',page.headers)
         self.assertIn('no-store',page.headers['Cache-Control'])
         self.assertNotIn(self.module.CSRF,page.text)
@@ -1557,6 +1560,11 @@ class TrackerTests(unittest.TestCase):
         status=self.client.get('/kiosk/'+key+'/status').json
         self.assertEqual((status['remaining'],status['stock_count'],status['cycle_day']),(9.5,1,3))
         self.assertEqual(status['jars'][0]['name'],'Legacy flower')
+        self.assertIn('average',status)
+        self.assertIn('projected',status)
+        self.assertGreaterEqual(status['average'],0)
+        if status['projected'] is not None:
+            self.assertGreaterEqual(status['projected'],0)
         self.assertEqual(self.scan().status_code,200)
         self.assertEqual(self.client.get('/kiosk/'+key+'/status').json['remaining'],9)
         privacy=self.client.get('/kiosk/'+key+'?summary=1')

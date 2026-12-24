@@ -30,7 +30,7 @@
   function status(message,stale){text("connection-status",message);const dot=el("status-dot");if(dot)dot.dataset.stale=String(stale);}
   function render(){
     text("remaining",gram(data.remaining));text("stock-count",data.stock_count+" stocked container"+(data.stock_count===1?"":"s"));
-    text("stock-value",money(data.stock_value)+" remaining value");text("today-use",gram(data.today_use));text("cycle-use",gram(data.cycle_use));text("daily-cost",money(data.daily_cost));text("cycle-purchases",money(data.cycle_purchases));
+    text("stock-value",money(data.stock_value)+" remaining value");text("today-use",gram(data.today_use));text("cycle-use",gram(data.cycle_use));text("daily-cost",money(data.daily_cost));text("daily-average",gram(data.average));text("stock-projected",gram(data.projected));
     text("cycle-day",data.cycle_day==null?"No cycle":"Day "+data.cycle_day+" of 28");
     const progress=el("cycle-progress");if(progress)progress.value=data.cycle_day||0;
     const list=el("jar-list");if(list&&Array.isArray(data.jars)){
