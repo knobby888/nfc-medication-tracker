@@ -1550,6 +1550,7 @@ class TrackerTests(unittest.TestCase):
         self.assertIn('Legacy flower',page.text)
         self.assertIn('Daily recorded average',page.text)
         self.assertIn('Stock at next delivery',page.text)
+        self.assertIn('Cycle usage value',page.text)
         self.assertNotIn('Cycle purchases',page.text)
         self.assertIn('X-Frame-Options',page.headers)
         self.assertIn('no-store',page.headers['Cache-Control'])
@@ -1562,6 +1563,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(status['jars'][0]['name'],'Legacy flower')
         self.assertIn('average',status)
         self.assertIn('projected',status)
+        self.assertIn('cycle_usage_value',status)
         self.assertGreaterEqual(status['average'],0)
         if status['projected'] is not None:
             self.assertGreaterEqual(status['projected'],0)
@@ -1571,7 +1573,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(privacy.status_code,200)
         self.assertNotIn('Legacy flower',privacy.text)
         private_data=self.client.get('/kiosk/'+key+'/status?summary=1').json
-        for field in ('jars','daily_cost','stock_value','cycle_purchases'):
+        for field in ('jars','daily_cost','stock_value','cycle_purchases','cycle_usage_value'):
             self.assertNotIn(field,private_data)
         self.assertEqual(private_data['remaining'],9)
         # Neither the ordinary dashboard nor its backups need a kiosk key now.

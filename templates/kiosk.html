@@ -11,7 +11,8 @@
 {% if not snapshot.summary_only %}
 <article class="display-card mini-metric"><span class="eyebrow">Daily recorded cost</span><strong id="daily-cost">{{snapshot.daily_cost|gbp}}</strong></article>
 <article class="display-card mini-metric"><span class="eyebrow">Daily recorded average</span><strong id="daily-average">{{snapshot.average|g}}</strong></article>
-<article class="display-card mini-metric projected-metric"><span class="eyebrow">Stock at next delivery</span><strong id="stock-projected">{{snapshot.projected|g}}</strong></article>
+<article class="display-card mini-metric"><span class="eyebrow">Cycle usage value</span><strong id="cycle-usage-value">{{snapshot.cycle_usage_value|gbp}}</strong></article>
+<article class="display-card mini-metric"><span class="eyebrow">Stock at next delivery</span><strong id="stock-projected">{{snapshot.projected|g}}</strong></article>
 {% endif %}
 </section>
 {% endmacro %}
