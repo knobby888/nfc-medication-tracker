@@ -1,0 +1,16 @@
+# Optional local override, installed by sudo bash usb-mount.sh UUID.
+services:
+  tracker:
+    volumes:
+      - type: bind
+        source: /mnt/flower-ledger-usb
+        target: /usb-backups
+        bind:
+          propagation: rslave
+  maintenance:
+    volumes:
+      - type: bind
+        source: /mnt/flower-ledger-usb
+        target: /usb-backups
+        bind:
+          propagation: rslave

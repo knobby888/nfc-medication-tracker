@@ -36,7 +36,27 @@ This restores the exact pre-upgrade Docker image and data copy. Data recorded af
 
 ## CSV and backups
 
-The database is authoritative. A local maintenance container refreshes the CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Choose **NFC & backups → Backup & restore** to configure daily, weekly or monthly database backups, UK time, weekday/month day and the number of scheduled copies to retain (default 30). Monthly dates beyond the month end use its final day. The maintenance service checks every minute; if the Pi misses one or more scheduled times, it makes one catch-up backup at the next opportunity. **Backup now** saves an independent manual copy. Scheduled copies, manual copies and pre-restore safety copies are kept in `data/backups/`; the retention rule prunes only scheduled/legacy daily database backups. Daily CSV snapshots retain the existing 30-day policy. The main transaction ledger is never pruned.
+The database is authoritative. A local maintenance container refreshes the CSV files in `data/csv/` every minute; successful writes also refresh them immediately. CSVs are generated atomically, use UTF-8 with BOM for Excel, and escape formula-like text. Choose **NFC & backups → Backup & restore** to configure daily, weekly or monthly database backups, UK time, weekday/month day and the number of scheduled copies to retain (default 30). Monthly dates beyond the month end use its final day. The maintenance service checks every minute; if the Pi misses one or more scheduled times, it makes one catch-up backup at the next opportunity. **Backup now** saves an independent manual copy. By default, scheduled copies, manual copies and pre-restore safety copies are kept in `data/backups/`; the retention rule prunes only scheduled/legacy daily database backups. Daily CSV snapshots retain the existing 30-day policy. The main transaction ledger is never pruned.
+
+### USB database backup destination
+
+Existing installations remain **Internal storage** by default. To enable USB backup destinations, plug a USB flash drive or SSD into the Pi. Use an existing supported filesystem (ext4, FAT, or exFAT); the script never formats a drive. From the installation directory:
+
+```sh
+sudo bash usb-mount.sh
+```
+
+The command lists attached disks, their transport, filesystem, label, UUID and mountpoints. Identify the **USB filesystem UUID** (not the Pi's boot or data disk). Then run, replacing the example with your actual UUID:
+
+```sh
+sudo bash usb-mount.sh YOUR-UUID
+```
+
+The helper checks the USB device and mounts it under `/mnt/flower-ledger-usb/YOUR-UUID`, creates a machine-local Compose override for this dedicated directory only, and recreates the containers if the mount is not already visible. It does not expose the entire host filesystem or change the scan key. In **NFC & backups → Backup & restore**, refresh drives, select **Internal storage (SD card)**, **USB drive**, or **Internal storage + USB drive** and select the mounted USB UUID from the second dropdown. Save settings, then click **Backup now** to test. Database files appear on the drive in `FlowerLedger/`; saved backups include their source and can be downloaded or restored through the same validated preview workflow, including after a fresh install and mounting the old drive.
+
+The USB mount helper does not edit fstab or auto-mount raw devices on a headless Pi. Run it again after a reboot or after safely reconnecting the drive unless you have already arranged a persistent host mount under the same UUID directory. To safely disconnect, wait for the backup to finish and run `sudo umount /mnt/flower-ledger-usb/YOUR-UUID` before unplugging; do not force unmount a busy drive. The app detects mounted drives, shows available space and connection state, and catches up one missed scheduled backup per destination on its next maintenance check. USB-only never falls back to internal database backups, and in Both mode the internal schedule continues independently of USB disconnects. Daily CSV snapshots, backup configuration and mandatory pre-restore safety copies stay on the Pi. A USB database backup restores the ledger, not the entire OS, Docker settings or credentials; retain your separate Pi image backups.
+
+If a custom Compose override already exists, merge the dedicated volume from `compose.usb.yaml` yourself instead of overwriting it. The helper is deliberately opt-in so installations without USB keep the original Compose configuration.
 
 ### Restore a database
 

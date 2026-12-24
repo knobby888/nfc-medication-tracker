@@ -8,3 +8,6 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+# Machine-local USB mount configuration
+compose.override.yaml

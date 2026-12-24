@@ -206,6 +206,115 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("Next scheduled backup",self.client.get("/?tab=settings").text)
         self.assertIn("07 Jan 2030 07:00",self.client.get("/?tab=settings").text)
 
+    def test_usb_backups_both_catch_up_and_restore(self):
+        from datetime import datetime,timezone
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        import re
+        m=self.module
+        usb=self.root/"simulated-usb"; usb.mkdir()
+        connected=[True]
+        @contextmanager
+        def opened(ident):
+            if ident!="USB-123" or not connected[0]: raise OSError("USB not mounted")
+            fd=os.open(usb,os.O_RDONLY|os.O_DIRECTORY)
+            try: yield fd,dict(id=ident,mount_id=m.mount_id(fd),device=os.fstat(fd).st_dev,readonly=False)
+            finally: os.close(fd)
+        instant=[datetime(2030,1,1,12,tzinfo=timezone.utc)]
+        m.now=lambda:instant[0]
+        with patch.object(m,"open_usb_mount",side_effect=opened), patch.object(m,"usb_mounts",side_effect=lambda:{"USB-123":{}} if connected[0] else {}):
+            form=dict(frequency="daily",at="07:00",retention="1",destination="both",usb_drive="USB-123")
+            self.assertEqual(self.post("/backup/settings",**form).status_code,302)
+            folder=usb/"FlowerLedger"
+            self.assertTrue((folder/"scheduled-20300101T070000.db").exists())
+            self.assertEqual(self.post("/backup/now").status_code,302)
+            manual=next(folder.glob("manual-*.db"))
+            local=self.root/"backups"
+            self.assertEqual(len(list(local.glob("manual-*.db"))),1)
+            page=self.client.get("/?tab=settings").text
+            self.assertIn("USB-123",page)
+            self.assertIn("Internal storage + USB drive",page)
+            self.assertIn("Connected",page)
+            self.assertEqual(self.client.get("/backup/file/"+manual.name+"?location=usb:USB-123").data,manual.read_bytes())
+            connected[0]=False
+            instant[0]=datetime(2030,1,4,12,tzinfo=timezone.utc)
+            m.maintain()
+            self.assertTrue((local/"scheduled-20300104T070000.db").exists())
+            self.assertEqual(m.backup_config()["usb_last_slot"],"20300101T070000")
+            self.assertIn("Disconnected",self.client.get("/?tab=settings").text)
+            self.assertEqual(self.client.get("/backup/file/"+manual.name+"?location=usb:USB-123").status_code,404)
+            self.assertEqual(self.post("/backup/now").status_code,302)
+            self.assertEqual(len(list(folder.glob("manual-*.db"))),1)
+            # Changing retention while disconnected must not lose the due slot.
+            self.assertEqual(self.post("/backup/settings",**form).status_code,302)
+            connected[0]=True
+            m.maintain(); m.maintain()
+            self.assertEqual([p.name for p in folder.glob("scheduled-*.db")],["scheduled-20300104T070000.db"])
+            self.assertEqual(m.backup_config()["usb_last_slot"],"20300104T070000")
+            self.assertEqual(m.backup_config()["usb_error"],"")
+            self.assertEqual(self.post("/correct/1",grams="5").status_code,302)
+            preview=self.post("/restore/preview",saved=manual.name,location="usb:USB-123")
+            self.assertEqual(preview.status_code,200)
+            token=re.search(r'name="token" value="([^"]+)"',preview.text).group(1)
+            # The staged snapshot remains valid when the USB is removed.
+            connected[0]=False
+            self.assertEqual(self.post("/restore/confirm",token=token,confirm="restore").status_code,302)
+            self.assertEqual(self.read("SELECT remaining FROM products WHERE id=1")[0]["remaining"],19)
+            self.assertEqual(len(list(local.glob("pre-restore-*.db"))),1)
+
+    def test_usb_only_no_fallback_and_validation(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        m=self.module
+        usb=self.root/"unmounted"; usb.mkdir()
+        local=m.backup_folder()
+        manual_before=list(local.glob("manual-*.db"))
+        scheduled_before=list(local.glob("scheduled-*.db"))
+        form=dict(frequency="daily",at="12:00",retention="30",destination="usb",usb_drive="USB-123")
+        self.assertEqual(self.post("/backup/settings",**form).status_code,400)
+        self.assertEqual(self.post("/backup/settings",**{**form,"usb_drive":"../bad"}).status_code,400)
+        # Simulate mountinfo discovery followed by an unmount before open.
+        fake=dict(path=usb,device=usb.stat().st_dev,mount_id=-1,readonly=False)
+        with patch.object(m,"usb_mounts",return_value={"USB-123":fake}):
+            self.assertEqual(self.post("/backup/settings",**form).status_code,302)
+            self.assertEqual(self.post("/backup/now").status_code,302)
+            self.assertEqual(list(usb.iterdir()),[])
+            self.assertEqual(list(local.glob("manual-*.db")),manual_before)
+            self.assertEqual(list(local.glob("scheduled-*.db")),scheduled_before)
+            self.assertIsNone(m.backup_config()["usb_last_slot"])
+            self.assertIn("USB backup failed",self.client.get("/?tab=settings").text)
+        # Even a mounted volume's symlinked backup directory is refused.
+        outside=self.root/"outside"; outside.mkdir()
+        (usb/"FlowerLedger").symlink_to(outside,target_is_directory=True)
+        @contextmanager
+        def opened(ident):
+            fd=os.open(usb,os.O_RDONLY|os.O_DIRECTORY)
+            try: yield fd,dict(device=os.fstat(fd).st_dev,mount_id=m.mount_id(fd),readonly=False)
+            finally: os.close(fd)
+        with patch.object(m,"open_usb_mount",side_effect=opened):
+            with self.assertRaises(OSError): m.make_usb_backup("USB-123","manual")
+        self.assertEqual(list(outside.iterdir()),[])
+
+    def test_usb_only_manual_and_scheduled_writes(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        m=self.module; usb=self.root/"fake-usb"; usb.mkdir()
+        @contextmanager
+        def opened(ident):
+            fd=os.open(usb,os.O_RDONLY|os.O_DIRECTORY)
+            try: yield fd,dict(device=os.fstat(fd).st_dev,mount_id=m.mount_id(fd),readonly=False)
+            finally: os.close(fd)
+        local=m.backup_folder(); before=list(local.glob("*.db"))
+        with patch.object(m,"usb_mounts",return_value={"DRIVE":{}}),patch.object(m,"open_usb_mount",side_effect=opened):
+            self.assertEqual(self.post("/backup/settings",frequency="daily",at="00:00",destination="usb",usb_drive="DRIVE").status_code,302)
+            self.assertEqual(self.post("/backup/now").status_code,302)
+            files=list((usb/"FlowerLedger").glob("*.db"))
+            self.assertEqual(len(files),2)
+            for path in files:
+                with sqlite3.connect(path) as c:
+                    self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
+            self.assertEqual(list(local.glob("*.db")),before)
+
     def test_database_restore_preview_confirm_safety_and_duplicate(self):
         import re
         # Export a valid snapshot including an outstanding phone confirmation.

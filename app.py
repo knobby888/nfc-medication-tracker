@@ -1,5 +1,5 @@
 """Local flower inventory. Weights are integer half-gram units; timestamps are UTC."""
-import csv, io, os, sqlite3, hmac, hashlib, math, secrets, tempfile, time, fcntl, logging, json, re, zipfile
+import csv, io, os, sqlite3, hmac, hashlib, math, secrets, tempfile, time, fcntl, logging, json, re, zipfile, stat, shutil
 from collections import defaultdict
 from contextlib import contextmanager, closing
 from datetime import date, datetime, timedelta, timezone
@@ -1496,7 +1496,8 @@ def atomic_write(path,payload):
 
 # Backup scheduling is local to this installation, not overwritten by restored
 # ledger files. The existing maintenance worker checks every minute.
-BACKUP_DEFAULTS=dict(frequency="daily",weekday=0,monthday=1,at="00:00",retention=30,last_slot=None)
+BACKUP_DEFAULTS=dict(frequency="daily",weekday=0,monthday=1,at="00:00",retention=30,last_slot=None,
+                     destination="local",usb_drive="",usb_last_slot=None,usb_error="")
 RESTORE_LIMIT=32*1024*1024
 RESTORE_TTL=900
 BACKUP_NAME=re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|(?:scheduled|manual|pre-restore)-[0-9]{8}T[0-9]{6}(?:-[a-f0-9]{8})?)\.db")
@@ -1535,37 +1536,177 @@ def backup_slots(config,instant):
 
 def slot_key(instant): return instant.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S")
 
-def backup_files():
-    return sorted((p for p in backup_folder().iterdir() if p.is_file() and not p.is_symlink() and BACKUP_NAME.fullmatch(p.name)),
+# Only an explicitly mounted USB partition below this dedicated host directory
+# is eligible. Never expose the host root or write into an unmounted directory.
+USB_ROOT=Path("/usb-backups")
+USB_ID=re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+def mount_unescape(value):
+    return re.sub(r"\\([0-7]{3})",lambda m:chr(int(m[1],8)),value)
+
+def usb_mounts():
+    drives={}
+    try: lines=Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError: return drives
+    for line in lines:
+        fields=line.split()
+        if len(fields)<10 or "-" not in fields: continue
+        path=Path(mount_unescape(fields[4]))
+        if path.parent!=USB_ROOT or not USB_ID.fullmatch(path.name): continue
+        try:
+            major,minor=map(int,fields[2].split(":"))
+            device=Path("/sys/dev/block")/fields[2]
+            # USB devices have a USB bus ancestor in the kernel device tree.
+            if not device.exists() or not any(re.fullmatch(r"usb\d+",part) for part in device.resolve().parts): continue
+            if os.makedev(major,minor)==ROOT.stat().st_dev: continue
+            drives[path.name]=dict(id=path.name,mount_id=int(fields[0]),device=os.makedev(major,minor),path=path,
+                readonly="ro" in fields[5].split(","))
+        except (OSError,ValueError): continue
+    return drives
+
+def mount_id(fd):
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"): return int(line.split()[1])
+    raise OSError("Cannot verify USB mount identity")
+
+@contextmanager
+def open_usb_mount(ident):
+    drive=usb_mounts().get(ident)
+    if not drive: raise OSError("USB drive is not mounted")
+    fd=os.open(drive["path"],os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        # If unmounted or replaced between discovery and open, don't write.
+        if os.fstat(fd).st_dev!=drive["device"] or mount_id(fd)!=drive["mount_id"]:
+            raise OSError("USB drive changed or disconnected")
+        yield fd,drive
+    finally: os.close(fd)
+
+@contextmanager
+def usb_folder(ident,create=False):
+    with open_usb_mount(ident) as (root_fd,drive):
+        if create:
+            if drive["readonly"]: raise OSError("USB drive is read-only")
+            try: os.mkdir("FlowerLedger",mode=0o700,dir_fd=root_fd)
+            except FileExistsError: pass
+        fd=os.open("FlowerLedger",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=root_fd)
+        try:
+            if os.fstat(fd).st_dev!=drive["device"] or mount_id(fd)!=drive["mount_id"]:
+                raise OSError("Backup directory is not on the selected USB drive")
+            # A pinned directory descriptor cannot resolve to the SD card even
+            # after a lazy unmount. USB writes use descriptor-relative syscalls.
+            yield fd
+        finally: os.close(fd)
+
+def usb_drives():
+    drives=[]
+    for ident in sorted(usb_mounts()):
+        try:
+            with open_usb_mount(ident) as (fd,drive):
+                space=os.fstatvfs(fd)
+                drives.append(dict(id=ident,free=f"{space.f_bavail*space.f_frsize/1024**3:.2f} GB",
+                    readonly=drive["readonly"]))
+        except OSError: continue
+    return drives
+
+def backup_files(folder=None):
+    if folder is None: folder=backup_folder()
+    return sorted((p for p in folder.iterdir() if BACKUP_NAME.fullmatch(p.name) and not p.is_symlink() and p.is_file()),
                   key=lambda p:(p.stat().st_mtime,p.name),reverse=True)
+
+def backup_rows(folder,location):
+    return [dict(name=p.name,size=p.stat().st_size,location=location,
+        timestamp=datetime.fromtimestamp(p.stat().st_mtime,TZ).strftime("%d %b %Y %H:%M"),
+        mtime=p.stat().st_mtime) for p in backup_files(folder)]
 
 def backup_info():
     with maintenance_lock():
         config=backup_config(); due,next_slot=backup_slots(config,now())
-        files=backup_files()
-        return dict(config=config,count=len(files),files=[dict(name=p.name,size=p.stat().st_size,
-            timestamp=datetime.fromtimestamp(p.stat().st_mtime,TZ).strftime("%d %b %Y %H:%M")) for p in files],
-            last=datetime.fromtimestamp(files[0].stat().st_mtime,TZ).strftime("%d %b %Y %H:%M") if files else "None yet",
-            next="Due now (next maintenance check)" if (config["last_slot"] or "")<slot_key(due) else next_slot.astimezone(TZ).strftime("%d %b %Y %H:%M"))
+        files=backup_rows(backup_folder(),"local"); drives=usb_drives()
+        for drive in drives:
+            try:
+                with usb_folder(drive["id"]) as fd:
+                    files.extend(backup_rows(Path(f"/proc/self/fd/{fd}"),"usb:"+drive["id"]))
+            except OSError: pass
+        files.sort(key=lambda f:(f["mtime"],f["name"]),reverse=True)
+        selected=next((d for d in drives if d["id"]==config["usb_drive"]),None)
+        usb_enabled=config["destination"] in ("usb","both")
+        local_enabled=config["destination"] in ("local","both")
+        local_due=local_enabled and (config["last_slot"] or "")<slot_key(due)
+        usb_due=usb_enabled and (config["usb_last_slot"] or "")<slot_key(due)
+        usb_status=("Not selected" if not config["usb_drive"] else "Disconnected / not mounted" if not selected else
+                    "Read-only" if selected["readonly"] else "Connected · "+selected["free"]+" free")
+        if config["usb_error"] and usb_enabled: usb_status+=" · "+config["usb_error"]
+        next_label=next_slot.astimezone(TZ).strftime("%d %b %Y %H:%M")
+        if local_due or (usb_due and selected and not selected["readonly"]):
+            next_label="Due now (next maintenance check)"
+        elif usb_due: next_label+=" · USB catch-up pending"
+        return dict(config=config,count=len(files),files=files,drives=drives,usb_status=usb_status,
+            last=files[0]["timestamp"] if files else "None yet",next=next_label,
+            last_local=next((f["timestamp"] for f in files if f["location"]=="local"),"None yet"),
+            last_usb=next((f["timestamp"] for f in files if f["location"]=="usb:"+config["usb_drive"]),"None visible"))
 
-def prune_backups(config):
+def prune_backups(config,folder=None):
     # Manual and pre-restore safety copies are never silently removed.
-    scheduled=[p for p in backup_files() if p.name.startswith("scheduled-") or re.fullmatch(r"\d{4}-\d{2}-\d{2}\.db",p.name)]
+    scheduled=[p for p in backup_files(folder) if p.name.startswith("scheduled-") or re.fullmatch(r"\d{4}-\d{2}-\d{2}\.db",p.name)]
     for p in scheduled[config["retention"]:]: p.unlink()
 
-def make_named_backup(kind,instant=None):
-    instant=instant or now()
+def backup_name(kind,instant):
     suffix="" if kind=="scheduled" else "-"+secrets.token_hex(4)
-    path=backup_folder()/f"{kind}-{slot_key(instant)}{suffix}.db"
+    return f"{kind}-{slot_key(instant)}{suffix}.db"
+
+def make_named_backup(kind,instant=None):
+    path=backup_folder()/backup_name(kind,instant or now())
     if not path.exists(): atomic_backup(path)
     return path
 
+def make_usb_backup(ident,kind,instant=None):
+    name=backup_name(kind,instant or now())
+    with usb_folder(ident,create=True) as fd:
+        try:
+            existing=os.stat(name,dir_fd=fd,follow_symlinks=False)
+        except FileNotFoundError: existing=None
+        if existing is not None:
+            if not stat.S_ISREG(existing.st_mode): raise OSError("Invalid existing USB backup")
+            # An atomic scheduled copy may already exist after a restart.
+            os.fsync(fd)
+            return name
+        # SQLite can canonicalize paths; make a consistent temporary snapshot
+        # locally, then copy to the USB using only pinned directory descriptors.
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot=Path(tmp)/"snapshot.db"
+            atomic_backup(snapshot)
+            temp=".backup-"+secrets.token_hex(16)
+            out=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+            try:
+                with os.fdopen(out,"wb") as target, snapshot.open("rb") as source:
+                    shutil.copyfileobj(source,target); target.flush(); os.fsync(target.fileno())
+                os.replace(temp,name,src_dir_fd=fd,dst_dir_fd=fd)
+                os.fsync(fd)
+            finally:
+                try: os.unlink(temp,dir_fd=fd)
+                except FileNotFoundError: pass
+    return name
+
 def scheduled_backup():
     config=backup_config(); due,_=backup_slots(config,now()); key=slot_key(due)
-    if (config["last_slot"] or "")<key:
-        make_named_backup("scheduled",due)
-        config["last_slot"]=key; save_backup_config(config)
-    prune_backups(config)
+    if config["destination"] in ("local","both"):
+        if (config["last_slot"] or "")<key:
+            make_named_backup("scheduled",due)
+            config["last_slot"]=key; save_backup_config(config)
+        prune_backups(config)
+    if config["destination"] in ("usb","both"):
+        before=dict(config)
+        try:
+            if (config["usb_last_slot"] or "")<key:
+                make_usb_backup(config["usb_drive"],"scheduled",due)
+                config["usb_last_slot"]=key
+            with usb_folder(config["usb_drive"]) as fd:
+                prune_backups(config,Path(f"/proc/self/fd/{fd}"))
+            config["usb_error"]=""
+        except (OSError,sqlite3.Error) as e:
+            config["usb_error"]="USB backup unavailable; retrying"
+            if before["usb_error"]!=config["usb_error"]: log.warning("USB backup unavailable: %s",e)
+        if config!=before: save_backup_config(config)
 
 def restore_staging():
     folder=ROOT/".restore-staging"; folder.mkdir(exist_ok=True,mode=0o700); return folder
@@ -1598,18 +1739,40 @@ def backup_settings():
         if freq not in ("daily","weekly","monthly") or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d",at) or not 0<=weekday<=6 or not 1<=monthday<=31 or not 1<=retention<=365: raise ValueError
     except ValueError: abort(400,"Invalid backup schedule")
     with maintenance_lock():
-        config=dict(frequency=freq,at=at,weekday=weekday,monthday=monthday,retention=retention,last_slot=None)
-        # New schedules take effect from their next occurrence, not a past slot.
-        config["last_slot"]=slot_key(backup_slots(config,now())[0])
+        old=backup_config()
+        destination=request.form.get("destination",old["destination"])
+        ident=request.form.get("usb_drive",old["usb_drive"])
+        if destination not in ("local","usb","both") or (ident and not USB_ID.fullmatch(ident)):
+            abort(400,"Invalid backup destination")
+        if destination in ("usb","both") and (not ident or (ident!=old["usb_drive"] and ident not in usb_mounts())):
+            abort(400,"Select a mounted USB drive")
+        config={**old,"frequency":freq,"at":at,"weekday":weekday,"monthday":monthday,"retention":retention,
+                "destination":destination,"usb_drive":ident}
+        due=slot_key(backup_slots(config,now())[0])
+        if any(config[k]!=old[k] for k in ("frequency","at","weekday","monthday")):
+            config["last_slot"]=config["usb_last_slot"]=due
+        if ident!=old["usb_drive"] or (destination in ("usb","both") and old["destination"]=="local"):
+            config["usb_last_slot"]=None
+            config["usb_error"]=""
+        if destination in ("local","both") and old["destination"]=="usb": config["last_slot"]=None
         save_backup_config(config)
-    flash("Backup schedule saved. Missed backups will catch up when the Pi is running.")
+    flash("Backup schedule and destination saved. Missed backups catch up when the destination is available.")
     return redirect(url_for("home",tab="settings",_anchor="backup-settings"))
 
 @app.post("/backup/now")
 def backup_now():
-    with maintenance_lock():
-        with database_gate(): path=make_named_backup("manual")
-    flash(f"Backup saved: {path.name}")
+    with maintenance_lock(), database_gate():
+        config=backup_config(); messages=[]
+        for location in ("local","usb"):
+            if config["destination"] not in (location,"both"): continue
+            try:
+                if location=="local": name=make_named_backup("manual").name
+                else: name=make_usb_backup(config["usb_drive"],"manual")
+                messages.append(f"Backup saved ({location.upper()}): {name}")
+            except (OSError,sqlite3.Error) as e:
+                log.warning("Manual %s backup failed: %s",location,e)
+                messages.append(f"{location.upper()} backup failed. Check the drive and available space.")
+        for message in messages: flash(message)
     return redirect(url_for("home",tab="settings",_anchor="backup-settings"))
 
 def named_backup(name):
@@ -1618,11 +1781,24 @@ def named_backup(name):
     if not path.is_file() or path.is_symlink(): abort(404)
     return path
 
+def read_named_backup(name,location,limit=-1):
+    if not BACKUP_NAME.fullmatch(name): abort(404)
+    if location=="local":
+        with named_backup(name).open("rb") as f: return f.read(limit)
+    if not location.startswith("usb:") or not USB_ID.fullmatch(location[4:]): abort(404)
+    try:
+        with usb_folder(location[4:]) as folder:
+            fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=folder)
+            with os.fdopen(fd,"rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): abort(404)
+                return f.read(limit)
+    except OSError: abort(404,"USB backup is not available")
+
 @app.get("/backup/file/<name>")
 def backup_file(name):
     with maintenance_lock():
-        path=named_backup(name)
-        return Response(path.read_bytes(),mimetype="application/octet-stream",headers={"Content-Disposition":f'attachment; filename="{name}"'})
+        content=read_named_backup(name,request.args.get("location","local"))
+        return Response(content,mimetype="application/octet-stream",headers={"Content-Disposition":f'attachment; filename="{name}"'})
 
 def restore_serializer(): return URLSafeTimedSerializer(app.secret_key,salt="database-restore-v1")
 
@@ -1662,9 +1838,8 @@ def restore_preview():
         nonce=secrets.token_hex(24); stage=restore_staging()/(nonce+".db")
         try:
             if request.form.get("saved"):
-                source=named_backup(request.form["saved"])
-                filename=source.name
-                with source.open("rb") as f: content=f.read(RESTORE_LIMIT+1)
+                filename=request.form["saved"]
+                content=read_named_backup(filename,request.form.get("location","local"),RESTORE_LIMIT+1)
             else:
                 upload=request.files.get("database")
                 if not upload or not upload.filename: abort(400,"Select a database backup")
