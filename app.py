@@ -2018,6 +2018,7 @@ def kiosk_snapshot(summary_only):
     cycle=s["cycle"] if schedule else None
     stocked=sorted((p for p in data[0] if not p["archived"] and p["remaining"]>0),key=lambda p:(p["remaining"],product_key(p["name"]),p["id"]))
     result=dict(now_ms=clock["now_ms"],target_ms=clock["target_ms"],target_date=clock["target_date"],
+        reorder_ms=uk_midnight_ms((date.fromisoformat(clock["target_date"])-timedelta(days=10)).isoformat()) if clock["target_date"] else None,
         cycle_day=cycle["day"] if cycle else None,remaining=s["remaining"],stock_count=len(stocked),
         today_use=s["today_use"],cycle_use=s["cycle_use"] if cycle else None,summary_only=summary_only)
     if not summary_only:

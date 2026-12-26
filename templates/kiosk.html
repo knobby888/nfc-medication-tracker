@@ -33,7 +33,7 @@
 {% if snapshot.summary_only %}
 <article class="display-card stock-card"><span class="eyebrow">Current inventory</span><strong class="hero-value" id="remaining">{{snapshot.remaining|g}}</strong><span class="hero-sub" id="stock-count">{{snapshot.stock_count}} stocked</span></article>
 {% endif %}
-<article class="display-card delivery-card"><span class="eyebrow">Next delivery</span><div class="delivery-count"><strong class="hero-value delivery-value" id="delivery-days">—</strong><span class="hero-sub" id="delivery-time">—</span></div><span class="stock-value" id="delivery-date">—</span><div class="cycle-line"><span id="cycle-day">—</span><progress id="cycle-progress" max="28" value="{{snapshot.cycle_day or 0}}" aria-label="Current cycle day"></progress></div></article>
+<article class="display-card delivery-card"><span class="eyebrow">Next delivery</span><div class="delivery-count"><strong class="hero-value delivery-value" id="delivery-days">—</strong><span class="hero-sub" id="delivery-time">—</span></div><span class="stock-value" id="delivery-date">—</span><div class="reorder-line"><span class="eyebrow">Prescription reorder</span><strong id="reorder-count">—</strong><span class="stock-value" id="reorder-date">—</span></div><div class="cycle-line"><span id="cycle-day">—</span><progress id="cycle-progress" max="28" value="{{snapshot.cycle_day or 0}}" aria-label="Current cycle day"></progress></div></article>
 {% if not snapshot.summary_only %}{{statistics()}}{% endif %}
 </section>
 {% if snapshot.summary_only %}{{statistics()}}{% endif %}

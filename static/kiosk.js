@@ -14,7 +14,12 @@
     const pad=n=>String(n).padStart(2,"0");
     return {days:Math.floor(sec/86400)+"d",time:pad(Math.floor(sec%86400/3600))+"h "+pad(Math.floor(sec%3600/60))+"m "+pad(sec%60)+"s",date:targetFmt.format(new Date(target))};
   }
-  if(typeof module!=="undefined"&&module.exports)module.exports={countdown};
+  function reorder(target,time){
+    if(target==null)return {label:"No schedule",date:"—",ready:false};
+    const c=countdown(target,time);
+    return {label:time>=target?"Ready to reorder":c.days+" "+c.time,date:c.date,ready:time>=target};
+  }
+  if(typeof module!=="undefined"&&module.exports)module.exports={countdown,reorder};
   if(typeof document==="undefined")return;
   const boot=document.getElementById("kiosk-boot");
   if(!boot)return;
@@ -25,6 +30,7 @@
   function tick(){
     const t=time(),d=new Date(t),c=countdown(data.target_ms,t);
     text("local-time",clockFmt.format(d));text("local-date",dateFmt.format(d));text("delivery-days",c.days);text("delivery-time",c.time);text("delivery-date",c.date);
+    const r=reorder(data.reorder_ms,t);text("reorder-count",r.label);text("reorder-date",r.date);const reminder=el("reorder-count");if(reminder)reminder.dataset.ready=String(r.ready);
     if(performance.now()-lastGood>20000)status("Offline · last known values",true);
   }
   function status(message,stale){text("connection-status",message);const dot=el("status-dot");if(dot)dot.dataset.stale=String(stale);}
